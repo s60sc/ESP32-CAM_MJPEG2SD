@@ -675,10 +675,10 @@ void applyState() {
 static void setupLamp() {
   // setup lamp LED according to type
   if (!lampInit) {
-    char val[10];
+    char val[12]; // Increased size for safe 32-bit integer conversion
 #ifdef LED_GPIO_NUM
     lampPin = LED_GPIO_NUM;
-    itoa(lampPin, val, 10);
+    snprintf(val, sizeof(val), "%d", lampPin);
     updateConfigVect("lampPin", val);
 #endif
 #ifdef USE_WS2812
@@ -686,10 +686,12 @@ static void setupLamp() {
 #else
     lampType = (int)LedType::Mono;
 #endif
-    itoa(lampType, val, 10);
+    snprintf(val, sizeof(val), "%d", lampType);
     updateConfigVect("lampType", val);
     thisLedType = (LedType)lampType;
-    char lampStr[10];
+    
+    char lampStr[16]; // Increased size for safe string copy
+    
     if (lampPin) {
       // hardware setup
       switch (thisLedType) {
@@ -697,28 +699,42 @@ static void setupLamp() {
           ledcAttach(lampPin, pwmFreqHz, 8);
           ledcAttach(lampPinG, pwmFreqHz, 8);
           ledcAttach(lampPinB, pwmFreqHz, 8);
-          strcpy(lampStr, "RGB3Pin");
+          snprintf(lampStr, sizeof(lampStr), "RGB3Pin");
           break;
         case LedType::WS2812:
           // rgbLedWrite() sets up RMT on first call
-          strcpy(lampStr, "WS2812");
+          snprintf(lampStr, sizeof(lampStr), "WS2812");
           break;
         case LedType::Mono:
         default:
           analogWriteResolution(lampPin, 8);  // 8 bit
           analogWriteFrequency(lampPin, pwmFreqHz);
-          strcpy(lampStr, "Mono");
+          snprintf(lampStr, sizeof(lampStr), "Mono");
           break;
       }
+      
       applyState();
       m_change = false;
       writeLed(m_onColor);  // initial state
-      if (ledHandle == NULL) xTaskCreateWithCaps(&ledTask, "ledTask", LED_STACK_SIZE, NULL, LED_PRI, &ledHandle, STACK_MEM);
+      
+      if (ledHandle == NULL) {
+        if (xTaskCreateWithCaps(&ledTask, "ledTask", LED_STACK_SIZE, NULL, LED_PRI, &ledHandle, STACK_MEM) != pdPASS) {
+          LOG_ERR("Failed to create ledTask");
+          return; // Do not set lampInit to true if task creation fails
+        }
+      }
+      
       lampInit = true;
-      lampLevel > 0 ? setLamp(lampLevel) : setLamp((uint8_t)Brightness::Medium);
- #ifdef LED_GPIO_NUM
+      
+      if (lampLevel > 0) {
+        setLamp(lampLevel);
+      } else {
+        setLamp((uint8_t)Brightness::Medium);
+      }
+      
+#ifdef LED_GPIO_NUM
       updateStatus("save", "0", true);
- #endif
+#endif
       LOG_INF("%s LED available on pin %d", lampStr, lampPin);
     }
   } 
