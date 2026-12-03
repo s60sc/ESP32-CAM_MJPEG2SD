@@ -8,6 +8,7 @@
 #include "ESP32-CAM_MJPEG2SD.h"
 
 void setup() {
+  delay(1000); // pre-start delay to partially address the cold-start problem
   bool res = utilsStartup();
 #ifndef AUXILIARY
   if (res) initCam();
