@@ -438,7 +438,7 @@ esp_err_t downloadFile(File& df, httpd_req_t* req) {
   snprintf(contentDisp, sizeof(contentDisp) - 1, "attachment; filename=%s", downloadName);
   httpd_resp_set_hdr(req, "Content-Disposition", contentDisp);
   char contentLength[10];
-  snprintf(contentLength, sizeof(contentLength) - 1, "%i", downloadSize);
+  snprintf(contentLength, sizeof(contentLength) - 1, "%zu", downloadSize);
   httpd_resp_set_hdr(req, "Content-Length", contentLength);
 
   if (needZip) {
