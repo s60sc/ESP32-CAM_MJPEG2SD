@@ -129,8 +129,12 @@ bool startStorage() {
     // Yield to scheduler to prevent Task Watchdog timeout before slow operation
     vTaskDelay(pdMS_TO_TICKS(1));
     res = prepSD_MMC();
-    if (res) listFolder(DATA_DIR);
-    else snprintf(startupFailure, SF_LEN, STARTUP_FAIL "Check SD card inserted");
+    if (res) {
+	listFolder(DATA_DIR);
+	}
+    else {
+	snprintf(startupFailure, SF_LEN, STARTUP_FAIL "Check SD card inserted");
+	}
     debugMemory("startStorage");
     return res; 
   }
@@ -153,7 +157,9 @@ bool startStorage() {
       vTaskDelay(pdMS_TO_TICKS(1));
       res = LittleFS.begin(formatIfMountFailed);
       // create data folder if not present
-      if (res) LittleFS.mkdir(DATA_DIR);
+      if (res) {
+	  LittleFS.mkdir(DATA_DIR);
+	  }
     }
 #endif
 #ifdef _FATFS_H_
@@ -163,7 +169,9 @@ bool startStorage() {
       vTaskDelay(pdMS_TO_TICKS(1));
       res = FFat.begin(formatIfMountFailed);
       // create data folder if not present
-      if (res && !FFat.exists(DATA_DIR)) FFat.mkdir(DATA_DIR);
+      if (res && !FFat.exists(DATA_DIR)) {
+	  FFat.mkdir(DATA_DIR);
+	  }
     }
 #endif
   }
@@ -173,7 +181,7 @@ bool startStorage() {
     const char* rootDir = (thisFS == LITTLEFS) ? DATA_DIR : "/";
     listFolder(rootDir);
   } else {
-    const char* fsName = (thisFS != TBD) ? fsTypes[thisFS] : "Unknown";
+    const char* fsName = (thisFS >= SDMMC && thisFS < TBD) ? fsTypes[thisFS] : "Unknown";
     snprintf(startupFailure, SF_LEN, STARTUP_FAIL "Failed to mount %s", fsName);  
     dataFilesChecked = true; // disable setupAssist as no file system
   }
