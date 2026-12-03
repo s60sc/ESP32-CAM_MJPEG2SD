@@ -957,11 +957,11 @@ static uint8_t ch = 0;
 static uint32_t lastCommandSend = 0;
 static bool firstOK = true;
 static bool firstFail = true;
-volatile bool gotReply = false;
+std::atomic<bool> gotReply = false;
 TaskHandle_t espNowHandle = NULL;
 
 static QueueHandle_t rxQueue;
-static volatile uint32_t lastReceive = 0;
+static std::atomic<uint32_t> lastReceive = 0;
 static bool linkUp = false;
 
 void sendCommandEspNow(const AppDataPacket &p) {
@@ -1065,7 +1065,7 @@ static void onReceive(const esp_now_recv_info_t* info, const uint8_t* data, int 
   // validate, timestamp and queue received data
   if (len != sizeof(AppDataPacket)) return;
   if (!otherMAC[0]) memcpy(otherMAC, info->src_addr, PKT_LEN);
-  lastReceive = millis();
+  lastReceive.store(millis(), std::memory_order_relaxed);
   xQueueSend(rxQueue, data, 0);   // drops the packet if the queue is full
 }
 
@@ -1101,7 +1101,7 @@ static void processReceiver() {
   }
 
   // Signed difference, so a timestamp set by the callback just now cannot underflow
-  int32_t age = (int32_t)(millis() - lastReceive);
+  int32_t age = (int32_t)(millis() - lastReceive.load(std::memory_order_relaxed));
   if (linkUp && age > HEARTBEAT_TIMEOUT) {
     linkUp = false;
     espNowLinkLost();

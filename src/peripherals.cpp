@@ -364,12 +364,12 @@ static void prepPIR() {
 static const int sRate = 1; // samples per analog reading
 static int xOffset = 0; // x zero offset
 static int yOffset = 0; // y zero offset
-static volatile bool lightsChanged = false;
+static std::atomic<bool> lightsChanged = false;
 TaskHandle_t stickHandle = NULL;
 
 static void IRAM_ATTR buttonISR() {
   // joystick button pressed - toggle state
-  lightsChanged = !lightsChanged;
+  lightsChanged.store(!lightsChanged.load(std::memory_order_relaxed), std::memory_order_relaxed);
 }
 
 static void IRAM_ATTR stickISR() {
@@ -417,8 +417,9 @@ static void stickTask (void *pvParameter) {
 #if INCLUDE_MCPWM
       motorSpeed(motorCycle);
 #endif
-      if (lightsChanged != lightsStatus) setLightsRC(lightsChanged);
-      lightsStatus = lightsChanged;
+      bool lightsChangedNow = lightsChanged.load(std::memory_order_relaxed);
+      if (lightsChangedNow != lightsStatus) setLightsRC(lightsChangedNow);
+      lightsStatus = lightsChangedNow;
       LOG_VRB("Xpos %d, Ypos %d, button %d", xPos, yPos, lightsStatus);
     }
     if (stepperUse) doStep();

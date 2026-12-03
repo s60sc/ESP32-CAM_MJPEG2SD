@@ -22,7 +22,7 @@ static bool devHub = false;
 char AuxIP[MAX_IP_LEN];
 bool useUart = false; 
 int quality; // Variable to hold quality for RTSP frame
-volatile audioAction THIS_ACTION = PASS_ACTION;
+std::atomic<audioAction> THIS_ACTION = PASS_ACTION;
 static void stopRC();
 
 /************************ webServer callbacks *************************/
@@ -198,7 +198,7 @@ bool updateAppStatus(const char* variable, const char* value, bool fromUser) {
 #endif
 
     case murmur3_32("delete"):
-      stopPlayback = true;
+      stopPlayback.store(true, std::memory_order_relaxed);
       deleteFolderOrFile(value);
       break;
     case murmur3_32("record"):
@@ -812,7 +812,7 @@ void appSpecificWsHandler(const char* wsMsg) {
     case 'X':
 #if INCLUDE_AUDIO
       // stop remote mic stream
-      stopAudio = true;
+      stopAudio.store(true, std::memory_order_relaxed);
 #endif
     break;
     case 'C': 

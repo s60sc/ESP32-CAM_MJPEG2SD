@@ -40,7 +40,7 @@ static bool micUse = false; // esp mic available
 bool micRem = false; // use browser mic (depends on app)
 static bool ampUse = false; // whether esp amp / speaker available
 bool spkrRem = false; // use browser speaker
-bool volatile stopAudio = false;
+std::atomic<bool> stopAudio = false;
 static bool micRecording = false;
 
 // I2S devices
@@ -296,12 +296,13 @@ static void makeRecording() {
           break;
         }
       }
-      if (stopAudio) break;
+      if (stopAudio.load(std::memory_order_relaxed)) break;
     } // psram full
-    if (!stopAudio) wsJsonSend("stopRec", "1");
+    bool stopped = stopAudio.load(std::memory_order_relaxed);
+    if (!stopped) wsJsonSend("stopRec", "1");
     totalSamples = (recAudioBytes  - WAV_HDR_LEN) / sampleWidth;
-    LOG_INF("%s recording of %d samples", stopAudio ? "Stopped" : "Finished",  totalSamples);  
-    stopAudio = true;
+    LOG_INF("%s recording of %d samples", stopped ? "Stopped" : "Finished",  totalSamples);
+    stopAudio.store(true, std::memory_order_relaxed);
   } else LOG_WRN("PSRAM needed to record and play");
 }
 
@@ -311,23 +312,24 @@ static void playRecording() {
     for (int i = WAV_HDR_LEN; i < totalSamples * sampleWidth; i += sampleBytes) { 
       memcpy(sampleBuffer, recAudioBuffer+i, sampleBytes);
       ampOutput();
-      if (stopAudio) break;
+      if (stopAudio.load(std::memory_order_relaxed)) break;
     }
-    if (!stopAudio) wsJsonSend("stopPlay", "1");
-    LOG_INF("%s playing of %d samples", stopAudio ? "Stopped" : "Finished", totalSamples);
-    stopAudio = true;
+    bool stopped = stopAudio.load(std::memory_order_relaxed);
+    if (!stopped) wsJsonSend("stopPlay", "1");
+    LOG_INF("%s playing of %d samples", stopped ? "Stopped" : "Finished", totalSamples);
+    stopAudio.store(true, std::memory_order_relaxed);
   } else LOG_WRN("PSRAM needed to record and play");
 }
 
 static void VCactions() {
   // action user request
-  stopAudio = false;
+  stopAudio.store(false, std::memory_order_relaxed);
   closeI2S();
   prepAudio();
   setupFilters();
 
   // enum audioAction defined in appGlobals.h
-  switch (THIS_ACTION) {
+  switch (THIS_ACTION.load(std::memory_order_relaxed)) {
     case RECORD_ACTION:
       if (micRem) wsAsyncSendText("#M1");
       if (micUse || micRem) makeRecording();
@@ -341,7 +343,7 @@ static void VCactions() {
         if (micRem) wsAsyncSendText("#M1");
         LOG_INF("Passthru started");
         wsBufferLen = 0;
-        while (!stopAudio) passThru();
+        while (!stopAudio.load(std::memory_order_relaxed)) passThru();
         LOG_INF("Passthru stopped"); 
       }
     break;

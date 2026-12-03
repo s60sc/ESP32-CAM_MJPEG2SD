@@ -82,9 +82,9 @@ SemaphoreHandle_t frameSemaphore[MAX_STREAMS] = {NULL};
 SemaphoreHandle_t motionSemaphore = NULL;
 SemaphoreHandle_t aviMutex = NULL;
 static SemaphoreHandle_t frameReadySemaphore = NULL; // Event-driven wait for kept frame
-static volatile bool isPlaying = false; // controls playback on app
-bool isCapturing = false;
-bool stopPlayback = false; // controls if playback allowed
+static std::atomic<bool> isPlaying = false; // controls playback on app
+std::atomic<bool> isCapturing = false;
+std::atomic<bool> stopPlayback = false; // controls if playback allowed
 bool timeLapseOn = false;
 int dashCamOn = 0; // whether to use / duration of dashcam style continuous recording
 
@@ -600,10 +600,10 @@ static bool processFrame() {
   bool prevMotion = haveMotion;
   
   // determine if time to check for motion change
-  bool shouldMonitor = doRecording ? isCapturing : !dbgMotion;
+  bool shouldMonitor = doRecording ? isCapturing.load(std::memory_order_relaxed) : !dbgMotion;
   
   if (doMonitor(shouldMonitor)) {
-    if (useMotion && checkMotion(fb, isCapturing)) {
+    if (useMotion && checkMotion(fb, isCapturing.load(std::memory_order_relaxed))) {
       reasonMask |= 1; // Use bitwise OR to accumulate camera motion trigger.
     }
     if (!useMotion) {
@@ -643,13 +643,14 @@ static bool processFrame() {
   }
 
   // recording status
-  bool prevCapture = isCapturing;
-  isCapturing = haveMotion || forceRecord;
+  bool prevCapture = isCapturing.load(std::memory_order_relaxed);
+  bool isCapturingNow = haveMotion || forceRecord;
+  isCapturing.store(isCapturingNow, std::memory_order_relaxed);
   
-  if (isCapturing && !prevCapture) {
+  if (isCapturingNow && !prevCapture) {
     // new movement has occurred or record button pressed, start recording
     stopPlaying("New recording started"); // terminate any playback
-    stopPlayback = true; // stop any subsequent playback
+    stopPlayback.store(true, std::memory_order_relaxed); // stop any subsequent playback
     
     if (!dashCamOn) {
       // Updated logging to evaluate bitmask flags and display all active trigger sources.
@@ -671,7 +672,7 @@ static bool processFrame() {
     openAvi();
   }
 
-  if (isCapturing) {
+  if (isCapturingNow) {
     // capture is ongoing
     if (!dashCamOn) showProgress();
     if (frameCnt < frameLimit) {
@@ -679,7 +680,8 @@ static bool processFrame() {
       saveFrame(fb);
       if (frameCnt >= frameLimit) {
         // stop saving frames for this avi as limit reached
-        isCapturing = false;
+        isCapturing.store(false, std::memory_order_relaxed);
+        isCapturingNow = false;
         if (!dashCamOn) {
           logLine();
           LOG_WRN("Auto closed recording after %u frames", (unsigned int)frameLimit);
@@ -695,11 +697,11 @@ static bool processFrame() {
 
   if (frameRetained) releaseCapturedFrame(fb);
   else esp_camera_fb_return(fb);
-  if (!isCapturing && prevCapture) {
+  if (!isCapturingNow && prevCapture) {
     // finish recording (normal or forced)
     closeAvi();
     wsAsyncSendJson("ustatus", "\"showRecord\":0");
-    stopPlayback = false; // allow for playbacks
+    stopPlayback.store(false, std::memory_order_relaxed); // allow for playbacks
   }
   return res;
 }
@@ -708,7 +710,7 @@ static void captureTask(void* parameter) {
   // runs at period inerval,but catches up if interval exceeded
   TickType_t lastWake = xTaskGetTickCount(); 
   while (true) {
-    if (!isPlaying) processFrame();
+    if (!isPlaying.load(std::memory_order_relaxed)) processFrame();
     const TickType_t period = pdMS_TO_TICKS(FPSinterval);
     vTaskDelayUntil(&lastWake, period);
   }
@@ -758,7 +760,7 @@ static void readSD() {
   uint32_t rTime = millis();
   // read to interim dram before copying to psram
   readLen = 0;
-  if (!stopPlayback) {
+  if (!stopPlayback.load(std::memory_order_relaxed)) {
     readLen = playbackFile.read(iSDbuffer + RAMSIZE + CHUNK_HDR, RAMSIZE);
     LOG_VRB("SD read time %lu ms", millis() - rTime);
   }
@@ -769,7 +771,7 @@ static void readSD() {
 
 void openSDfile(const char* streamFile) {
   // open selected file on SD for streaming
-  if (stopPlayback) LOG_WRN("Playback refused - capture in progress");
+  if (stopPlayback.load(std::memory_order_relaxed)) LOG_WRN("Playback refused - capture in progress");
   else {
     stopPlaying("Already playing");
     strcpy(aviFileName, streamFile);
@@ -777,7 +779,7 @@ void openSDfile(const char* streamFile) {
     playbackFile = STORAGE.open(aviFileName, FILE_READ);
     playbackFile.seek(AVI_HEADER_LEN, SeekSet); // skip over header
     playbackFPS(aviFileName);
-    isPlaying = true; //playback status
+    isPlaying.store(true, std::memory_order_relaxed); //playback status
     doPlayback = true; // control playback
     readSD(); // prime playback task
   }
@@ -809,7 +811,7 @@ mjpegStruct getNextFrame(bool firstCall) {
   LOG_VRB("http send time %lu ms", millis() - hTime);
   hTimeTot += millis() - hTime;
   uint32_t mTime = millis();
-  if (!stopPlayback) {
+  if (!stopPlayback.load(std::memory_order_relaxed)) {
     // continue sending out frames
     if (!remainingBuff) {
       // load more data from SD
@@ -840,7 +842,8 @@ mjpegStruct getNextFrame(bool firstCall) {
         mjpegData.buffLen = buffOffset; // remainder of final jpeg
         mjpegData.buffOffset = 0; // from start of buff
         mjpegData.jpegSize = 0;
-        stopPlayback = completedPlayback = true;
+        stopPlayback.store(true, std::memory_order_relaxed);
+        completedPlayback = true;
         LOG_CMD("#SP"); // notify browser
         return mjpegData;
       } else {
@@ -891,7 +894,8 @@ mjpegStruct getNextFrame(bool firstCall) {
     }
     checkMemory();
     LOG_INF("*************************************\n");
-    stopPlayback = isPlaying = false;
+    stopPlayback.store(false, std::memory_order_relaxed);
+    isPlaying.store(false, std::memory_order_relaxed);
     mjpegData.buffLen = mjpegData.buffOffset = 0; // signal end of jpeg
   }
   hTime = millis();
@@ -899,9 +903,9 @@ mjpegStruct getNextFrame(bool firstCall) {
 }
 
 void stopPlaying(const char* reason) {
-  if (isPlaying) {
+  if (isPlaying.load(std::memory_order_relaxed)) {
     // force stop any currently running playback
-    stopPlayback = true;
+    stopPlayback.store(true, std::memory_order_relaxed);
     // wait till stopped cleanly, but prevent infinite loop
     uint32_t timeOut = millis();
     while (doPlayback && (millis() - timeOut < MAX_FRAME_WAIT)) {
@@ -915,8 +919,8 @@ void stopPlaying(const char* reason) {
     }
     logLine();
     LOG_INF("Playback stopped: %s", reason);
-    stopPlayback = false;
-    isPlaying = false;
+    stopPlayback.store(false, std::memory_order_relaxed);
+    isPlaying.store(false, std::memory_order_relaxed);
   }
 }
 

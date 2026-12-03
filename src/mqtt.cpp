@@ -383,7 +383,7 @@ void sendMqttHasDiscovery(){
   //Home Asssistant Camera
   sendHasEntities (hostName, "cam", "", "mdi:video", "camera", "still");
   mqttPublishPath("cmd", "still");
-  if (isCapturing) mqttPublishPath("record", "on");
+  if (isCapturing.load(std::memory_order_relaxed)) mqttPublishPath("record", "on");
   else mqttPublishPath("record", "off");
   mqttPublishPath("motion", "off"); 
 }
