@@ -1126,27 +1126,41 @@ void doAppPing(bool timeSynced) {
 bool appSetup() {
 #ifndef AUXILIARY
   LOG_INF("Selected board %s", CAM_BOARD);
-  if (saveFailure[0]) {
+  if (saveFailure[0] != '\0') {
+    // Format the failure message safely with bounds checking.
     snprintf(startupFailure, SF_LEN, STARTUP_FAIL "%s", saveFailure);
-    memcpy(startupFailure, saveFailure, SF_LEN);
-    saveFailure[0] = 0;
+    // Clear the original saveFailure buffer to prevent reuse.
+    saveFailure[0] = '\0';
     return false;
   } 
-  if (!prepCam()) return false;
+  
+  if (!prepCam()) {
+    return false;
+  }
+  
   startSustainTasks(); 
-  if (!prepRecording()) return false;
+  
+  if (!prepRecording()) {
+    // Note: startSustainTasks() was already called. 
+    // The caller must handle cleanup if this initialization fails.
+    return false;
+  }
 #else
   LOG_INF("AUXILIARY mode without camera");
 #endif
+
 #if INCLUDE_SMTP
   prepSMTP(); 
 #endif
+
 #if INCLUDE_FTP_HFS
   prepUpload();
 #endif
+
 #if INCLUDE_UART
   prepUart();
 #endif
+
 #if INCLUDE_PERIPH
   prepPeripherals();
  #if INCLUDE_MCPWM 
@@ -1154,35 +1168,42 @@ bool appSetup() {
  #endif
   stopRC();
 #endif
+
 #if INCLUDE_AUDIO
   prepAudio(); 
 #endif
+
 #if INCLUDE_TGRAM
   prepTelegram();
 #endif
+
 #if INCLUDE_I2C
   prepI2C();
  #if INCLUDE_TELEM
   prepTelemetry();
  #endif
 #endif
+
 #if INCLUDE_GPS
   prepGPS();
 #endif
+
 #if INCLUDE_DRONE
  #ifndef ESPNOW_RECEIVER
   prepUSB();
  #endif
 #endif
+
 #ifndef AUXILIARY
  #if INCLUDE_RTSP
   prepRTSP();
  #endif
 #else
  #if INCLUDE_DRONE
-////  prepDrone();
+  ////  prepDrone();
  #endif
 #endif
+
   return true;
 }
 
