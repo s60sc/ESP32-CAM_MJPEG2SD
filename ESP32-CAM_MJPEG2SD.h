@@ -57,14 +57,21 @@
   Optional features NOT included by default to reduce heap use 
   To include a particular feature, change false to true
 ***************************************************************/
-#define INCLUDE_DRONE false   // camDrone.cpp (when app installed on a drone)
+#define INCLUDE_DRONE false // not yet implemented
+
 #if INCLUDE_DRONE
-#define GY91_BACKWARD  // comment out if GY-91 mounted with X axis forward
-#endif
+  #define GY91_ORIENTATION 3 // one of FORWARD = 0, RIGHT = 1, REAR = 2, LEFT = 3
+  #define USE_SECURE true // for ESP-NOW: true for encryption, false for plaintext
+  // for ESP-NOW security a private ESPNOW_PSK_BYTES array should replace the values below - see note in espNow.cpp
+  #define ESPNOW_PSK_BYTES { \
+    0xA9, 0x69, 0xA5, 0x22, 0x8B, 0xA4, 0xF6, 0xEA, 0x01, 0x67, 0xCE, 0x03, 0xD0, 0xFE, 0x87, 0x13, \
+    0x3C, 0x23, 0x59, 0x22, 0xCC, 0x36, 0x5A, 0x8D, 0xAC, 0x97, 0x14, 0x01, 0x0A, 0x5D, 0xB0, 0xB9 }
+
+#else
 #define INCLUDE_FTP_HFS false // ftp.cpp (file upload)
 #define INCLUDE_TGRAM false   // telegram.cpp (Telegram app interface)
 #define INCLUDE_AUDIO false   // audio.cpp (microphones & speakers)
-#define INCLUDE_PERIPH false  // peripherals.cpp (servos, PIR, led etc)
+#define INCLUDE_PERIPH false  // peripherals.cpp (servos, PIR, etc)
 #define INCLUDE_SMTP false    // smtp.cpp (email)
 #define INCLUDE_MQTT false    // mqtt.cpp (MQTT)
 #define INCLUDE_HASIO false   // mqtt.cpp (Send home assistant discovery messages). Needs INCLUDE_MQTT true
@@ -91,6 +98,7 @@
 #define USE_LCD1602 false  // None
 #define USE_VL53L1X false  // Needs SparkFun_VL53L1X_4m_Laser_Distance_Sensor library
 
+
 // To include Edge Impulse arduino library for additional motion detect filtering
 // Use Edge Impulse Studio to create model:
 // - Select target device: Espressif ESP-EYE
@@ -100,6 +108,8 @@
 #define INCLUDE_TINYML false  // set to true 
 #define TINY_ML_LIB "your_impulse_edge_library.h" // replace with your lib
 // To activate ML, under web page Motion tab, select Use Machine Learning option
+
+#endif // !INCLUDE_DRONE
 
 /**************************************************************************/
 
