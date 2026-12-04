@@ -51,7 +51,7 @@ static void showPlayback(httpd_req_t* req) {
   stopPlaying("Already playing");
   forcePlayback = true;
   if (STORAGE.exists(inFileName)) {
-    if (stopPlayback) LOG_WRN("Playback refused - capture in progress");
+    if (stopPlayback.load(std::memory_order_relaxed)) LOG_WRN("Playback refused - capture in progress");
     else {
       LOG_INF("Playback enabled (SD file selected)");
       doPlayback = true;

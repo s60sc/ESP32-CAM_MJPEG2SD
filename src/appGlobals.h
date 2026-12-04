@@ -10,6 +10,7 @@
 
 #include "globals.h"
 #include "ESP32-CAM_MJPEG2SD.h"
+#include <atomic>
 
 // User's ESP32C3 board (auxiliary only)
 #if defined(CONFIG_IDF_TARGET_ESP32C3)
@@ -317,7 +318,7 @@ extern bool doRecording; // whether to capture to SD or not
 extern bool forceRecord; // Recording enabled by rec button or dashcam slider
 extern uint8_t FPS;
 extern uint8_t fsizePtr; // index to frameData[] for record
-extern bool isCapturing;
+extern std::atomic<bool> isCapturing;
 extern uint8_t lightLevel;  
 extern uint8_t lampLevel;  
 extern int micGain;
@@ -326,7 +327,7 @@ extern uint8_t minSeconds; // default min video length (includes moveStopSecs ti
 extern float motionVal;  // motion sensitivity setting - min percentage of changed pixels that constitute a movement
 extern uint8_t nightSwitch; // initial white level % for night/day switching
 extern bool nightTime; 
-extern bool stopPlayback;
+extern std::atomic<bool> stopPlayback;
 extern bool useMotion; // whether to use camera for motion detection (with motionDetect.cpp)  
 extern uint8_t colorDepth;
 extern bool timeLapseOn; // enable time lapse recording
@@ -421,8 +422,8 @@ extern bool spkrRem; // true to use browser speaker
 extern int mampBckIo; 
 extern int mampSwsIo;
 extern int mampSdIo;
-extern volatile bool stopAudio;
-extern volatile audioAction THIS_ACTION;
+extern std::atomic<bool> stopAudio;
+extern std::atomic<audioAction> THIS_ACTION;
 extern uint32_t SAMPLE_RATE; // audio sample rate
 extern SemaphoreHandle_t audioReadySemaphore;
 

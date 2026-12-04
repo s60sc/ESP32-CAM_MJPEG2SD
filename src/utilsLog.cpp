@@ -919,11 +919,41 @@ void runTaskStats(bool _onceOnly) {
 }
 #endif
 
+// Check memory statistics and log warnings if limits are low.
 void checkMemory(const char* source) {
-  LOG_INF("%s Free: heap %lu, block: %lu, min: %lu, pSRAM %lu", source[0] ? source : "Setup", ESP.getFreeHeap(), ESP.getMaxAllocHeap(), ESP.getMinFreeHeap(), ESP.getFreePsram());
-  if (ESP.getFreeHeap() < WARN_HEAP) LOG_WRN("Free heap only %lu, min %lu", ESP.getFreeHeap(), ESP.getMinFreeHeap());
-  if (ESP.getMaxAllocHeap() < WARN_ALLOC) LOG_WRN("Max allocatable heap block is only %lu", ESP.getMaxAllocHeap());
-  if (!source[0] && DEBUG_MEM) runTaskStats();
+    // Read memory values once to ensure one consistent reading.
+    const uint32_t free_heap  = ESP.getFreeHeap();
+    const uint32_t max_alloc  = ESP.getMaxAllocHeap();
+    const uint32_t min_free   = ESP.getMinFreeHeap();
+    const uint32_t free_psram = ESP.getFreePsram();
+
+    // Determine the source label safely to prevent null pointer access.
+    const char* label = (source != nullptr && source[0] != '\0') ? source : "Setup";
+
+    LOG_INF("%s Free: heap %lu, block: %lu, min: %lu, pSRAM %lu", 
+            label, 
+            static_cast<unsigned long>(free_heap), 
+            static_cast<unsigned long>(max_alloc), 
+            static_cast<unsigned long>(min_free), 
+            static_cast<unsigned long>(free_psram));
+
+    // Log a warning if the free heap is below the limit.
+    if (free_heap < WARN_HEAP) {
+        LOG_WRN("Free heap only %lu, min %lu", 
+                static_cast<unsigned long>(free_heap), 
+                static_cast<unsigned long>(min_free));
+    }
+
+    // Log a warning if the maximum allocatable block is below the limit.
+    if (max_alloc < WARN_ALLOC) {
+        LOG_WRN("Max allocatable heap block is only %lu", 
+                static_cast<unsigned long>(max_alloc));
+    }
+
+    // Run task statistics if the source is empty and debug is enabled.
+    if ((source == nullptr || source[0] == '\0') && DEBUG_MEM) {
+        runTaskStats();
+    }
 }
 
 uint32_t checkStackUse(TaskHandle_t thisTask, int taskIdx) {

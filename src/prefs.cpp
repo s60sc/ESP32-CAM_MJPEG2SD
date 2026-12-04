@@ -113,23 +113,64 @@ bool retrieveConfigVal(const char* variable, char* value) {
   return false; 
 }
 
-static void loadVectItem(const std::string& keyValGrpLabel) {
-  // extract a config tokens from input and load into configs vector
-  // comprises key : val : group : type : label
-  const int tokens = 5;
-  std::string token[tokens];
-  int i = 0;
-  if (keyValGrpLabel.length()) {
-    std::istringstream ss(keyValGrpLabel);
-    while (std::getline(ss, token[i++], DELIM));
-    if (i != tokens+1) LOG_ERR("Unable to parse '%s', len %u", keyValGrpLabel.c_str(), keyValGrpLabel.length());
-    else {
-      if (!ALLOW_SPACES) token[1].erase(std::remove(token[1].begin(), token[1].end(), ' '), token[1].end());
-      if (token[tokens-1][token[tokens-1].size() - 1] == '\r') token[tokens-1].erase(token[tokens-1].size() - 1);
-      configs.push_back({token[0], token[1], token[2], token[3], token[4]});
+static void loadVectItem(std::string_view keyValGrpLabel) {
+  // Return early if input is empty to avoid unnecessary processing.
+  if (keyValGrpLabel.empty()) {
+    return;
+  }
+
+  constexpr size_t tokens = 5;
+  std::array<std::string_view, tokens> views;
+  
+  size_t start = 0;
+  size_t count = 0;
+  
+  // Parse tokens manually to avoid std::istringstream heap allocation overhead.
+  for (size_t i = 0; i < keyValGrpLabel.length() && count < tokens; ++i) {
+    if (keyValGrpLabel[i] == DELIM) {
+      views[count++] = keyValGrpLabel.substr(start, i - start);
+      start = i + 1;
     }
   }
-  if (configs.size() > MAX_CONFIGS) LOG_ERR("Config file entries: %u exceed max: %u", configs.size(), MAX_CONFIGS);
+  
+  // Capture the final token (handles cases with fewer than 'tokens' delimiters).
+  if (count < tokens) {
+    views[count++] = keyValGrpLabel.substr(start);
+  }
+
+  // Validate that exactly the expected number of tokens were found.
+  if (count != tokens) {
+    LOG_ERR("Unable to parse config line, len %u", static_cast<unsigned int>(keyValGrpLabel.length()));
+    return;
+  }
+
+  // Materialize views into owned strings for modification and storage.
+  std::string t0(views[0]);
+  std::string t1(views[1]);
+  std::string t2(views[2]);
+  std::string t3(views[3]);
+  std::string t4(views[4]);
+
+  // Remove spaces from the value token if not allowed.
+  if (!ALLOW_SPACES) {
+    t1.erase(std::remove(t1.begin(), t1.end(), ' '), t1.end());
+  }
+
+  // Safely remove trailing carriage return from the label token.
+  if (!t4.empty() && t4.back() == '\r') {
+    t4.pop_back();
+  }
+
+  // Enforce maximum capacity limit before insertion to prevent heap exhaustion.
+  if (configs.size() >= MAX_CONFIGS) {
+    LOG_ERR("Config file entries: %u exceed max: %u", 
+            static_cast<unsigned int>(configs.size() + 1), 
+            static_cast<unsigned int>(MAX_CONFIGS));
+    return;
+  }
+
+  // Use move semantics to transfer ownership and avoid redundant string copies.
+  configs.push_back({std::move(t0), std::move(t1), std::move(t2), std::move(t3), std::move(t4)});
 }
 
 static void saveConfigVect() {

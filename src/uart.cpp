@@ -80,8 +80,8 @@ static QueueHandle_t rx_msg_queue = NULL;     // depth 1, written with xQueueOve
 static SemaphoreHandle_t uartTxMutex = NULL;  // serialises uart writes from uartTxTask and uartRxTask
 
 // Heartbeat state. Only uartRxTask() writes these.
-static volatile bool linkUp = false;
-static volatile uint32_t lastRxMs = 0;  // time of last valid frame
+static std::atomic<bool> linkUp = false;
+static std::atomic<uint32_t> lastRxMs = 0;  // time of last valid frame
 static uint8_t hbSeq = 0;               // client: last ping sequence number
 static uint32_t hbSentMs = 0;           // client: time last ping was sent
 static uint32_t hbRttMs = 0;            // client: last measured round trip time
@@ -225,9 +225,10 @@ static void heartbeatTick() {
     writeFrame(ping, sizeof(ping));
   }
 
-  bool up = (now - lastRxMs) < HB_TIMEOUT_MS;
-  if (up != linkUp) {
-    linkUp = up;
+  bool up = (now - lastRxMs.load(std::memory_order_relaxed)) < HB_TIMEOUT_MS;
+  bool linkUpNow = linkUp.load(std::memory_order_relaxed);
+  if (up != linkUpNow) {
+    linkUp.store(up, std::memory_order_relaxed);
     if (up) LOG_INF("UART link UP (rtt %lu ms)", (unsigned long)hbRttMs);
     else LOG_WRN("UART link DOWN: no frames for %d ms", HB_TIMEOUT_MS);
   }
@@ -235,7 +236,7 @@ static void heartbeatTick() {
 
 // True if a valid frame was received within HB_TIMEOUT_MS (client and auxiliary)
 bool uartLinkUp(void) {
-  return linkUp;
+  return linkUp.load(std::memory_order_relaxed);
 }
 
 // --------------------------------------------------------------------
@@ -259,14 +260,14 @@ static size_t drainRxBuffer(rx_msg_t *msg) {
 
     for (int i = 0; i < n; i++) {
       if (parserFeed(rx_chunk[i], msg)) {
-        lastRxMs = millis();  // any valid frame is proof of life
+        lastRxMs.store(millis(), std::memory_order_relaxed);  // any valid frame is proof of life
         if (msg->length == 2 && msg->data[0] == HB_PING) {
           // echo the sequence number back
           uint8_t pong[2] = { HB_PONG, msg->data[1] };
           writeFrame(pong, sizeof(pong));
         } else if (msg->length == 2 && msg->data[0] == HB_PONG) {
           // pong for the latest ping gives the round trip time
-          if (msg->data[1] == hbSeq) hbRttMs = lastRxMs - hbSentMs;
+          if (msg->data[1] == hbSeq) hbRttMs = lastRxMs.load(std::memory_order_relaxed) - hbSentMs;
         } else {
           LOG_VRB("Valid packet received! Length: %u", (unsigned)msg->length);
           xQueueOverwrite(rx_msg_queue, msg);  // latest wins; consumer gets data + length
@@ -284,7 +285,7 @@ static void uartRxTask(void *pvParameters) {
   parserReset();
 
   // start with link down, first ping goes out immediately
-  lastRxMs = millis() - HB_TIMEOUT_MS;
+  lastRxMs.store(millis() - HB_TIMEOUT_MS, std::memory_order_relaxed);
   hbSentMs = millis() - HB_INTERVAL_MS;
   while (1) {
     if (xQueueReceive(uart_event_queue, (void *)&event, pdMS_TO_TICKS(RX_IDLE_TIMEOUT_MS)) == pdTRUE) {

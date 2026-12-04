@@ -8,9 +8,14 @@
 #include "ESP32-CAM_MJPEG2SD.h"
 
 void setup() {
+  vTaskDelay(pdMS_TO_TICKS(1000)); // pre-start delay to partially address the cold-start problem
   bool res = utilsStartup();
 #ifndef AUXILIARY
-  if (res) initCam();
+  if (res) {
+    vTaskDelay(pdMS_TO_TICKS(200)); // allow SD card and system to settle before camera initialization
+    initCam();
+    vTaskDelay(pdMS_TO_TICKS(200)); // allow camera sensor internal regulators and clocks to stabilize
+  }
 #endif
   // connect network (WiFi or Ethernet per config) and start web server
   if (res && startNetwork()) {
@@ -24,6 +29,6 @@ void setup() {
 void loop() {
   // confirm not blocked in setup
   LOG_INF("=============== Total tasks: %u ===============\n", uxTaskGetNumberOfTasks() - 1);
-  delay(1000);
+  vTaskDelay(pdMS_TO_TICKS(1000));
   vTaskDelete(NULL); // free 8k ram
 }

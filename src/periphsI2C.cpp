@@ -706,10 +706,10 @@ uint16_t getTofData(uint8_t whichI2C) {
 
 RtcDS3231<TwoWire> Rtc(Wire);
 static bool DS3231ok = false;
-static volatile bool RTCalarmFlag = false;
+static std::atomic<bool> RTCalarmFlag = false;
 
 static void IRAM_ATTR RTCalarmISR() {
-  RTCalarmFlag = true;
+  RTCalarmFlag.store(true, std::memory_order_relaxed);
 }
 
 static bool setupRTC() {
@@ -811,8 +811,7 @@ int RTCalarmed() {
   // check if RTC alarm occurred and return alarm number
   int wasAlarmed = 0;
   if (DS3231ok) {
-    if (RTCalarmFlag) { 
-      RTCalarmFlag = false; // reset the flag
+    if (RTCalarmFlag.exchange(false, std::memory_order_relaxed)) {
       DS3231AlarmFlag flag = Rtc.LatchAlarmsTriggeredFlags(); // which alarms triggered and reset for next
       if (flag & DS3231AlarmFlag_Alarm1) wasAlarmed = 1; 
       if (flag & DS3231AlarmFlag_Alarm2) wasAlarmed = 2;

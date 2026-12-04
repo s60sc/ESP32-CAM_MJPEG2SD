@@ -27,7 +27,7 @@ bool teleUse = false;
 static int teleInterval = 1;
 static char* teleBuf[NUM_BUFF]; // csv and srt telemetry data buffers
 static size_t highPoint[NUM_BUFF]; // indexes to buffers
-static volatile bool capturing = false;
+static std::atomic<bool> capturing = false;
 static char teleFileName[FILE_NAME_LEN];
 char srtBuffer[MAX_LINE_LEN]; // store each srt entry, for subtitle streaming
 char csvHeader[MAX_LINE_LEN]; // column headers for CSV file
@@ -112,7 +112,7 @@ void storeSensorData(bool fromStream) {
   // can be called from telemetry task or streaming task
   if (fromStream) {
     // called from streaming task
-    if (capturing) return; // as being stored by telemetry task
+    if (capturing.load(std::memory_order_relaxed)) return; // as being stored by telemetry task
     else highPoint[0] = highPoint[1] = 0;
   }
   size_t startData = highPoint[1];
@@ -128,7 +128,7 @@ static void telemetryTask(void* pvParameters) {
   uint32_t sampleInterval = 1000 * (teleInterval < 1 ? 1 : teleInterval);
   while (true) {
     ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-    capturing = true;
+    capturing.store(true, std::memory_order_relaxed);
     int srtSeqNo = 1;
     uint32_t srtTime = 0;
     char timeStr[10];
@@ -142,7 +142,7 @@ static void telemetryTask(void* pvParameters) {
     highPoint[1] = 0;
     
     // loop while camera recording
-    while (capturing) {
+    while (capturing.load(std::memory_order_relaxed)) {
       uint32_t startTime = millis();
       // write header for this subtitle
       formatElapsedTime(timeStr, srtTime, true);
@@ -211,7 +211,7 @@ bool startTelemetry() {
 void stopTelemetry(const char* fileName) {
   // called when camera recording stopped
   if (teleUse) strcpy(teleFileName, fileName); 
-  capturing = false; // stop task
+  capturing.store(false, std::memory_order_relaxed); // stop task
 }
 
 #endif

@@ -77,7 +77,7 @@ static void mqtt_connected_handler(void *handler_args, esp_event_base_t base, in
 
 #if (INCLUDE_HASIO)
   sendMqttHasDiscovery();
-  vTaskDelay(1000 / portTICK_RATE_MS);   
+  vTaskDelay(pdMS_TO_TICKS(1000));
   sendMqttHasState();
   id = esp_mqtt_client_subscribe(mqtt_client, HASIO_AVAILABILITY, 1);
   if (id == -1){
@@ -99,7 +99,7 @@ static void mqtt_data_handler(void *handler_args, esp_event_base_t base, int32_t
 #if INCLUDE_HASIO
   if(strncmp(event->topic, HASIO_AVAILABILITY, event->topic_len) == 0){
     sendMqttHasDiscovery();
-    vTaskDelay(1000 / portTICK_RATE_MS);   
+    vTaskDelay(pdMS_TO_TICKS(1000));
     sendMqttHasState();
     return; 
   }
@@ -174,7 +174,7 @@ void checkForRemoteQuery() {
           sendMqttHasState();          
         } else if (!strcmp(query, "disc")) {
           sendMqttHasDiscovery();
-          vTaskDelay(1000 / portTICK_RATE_MS);   
+          vTaskDelay(pdMS_TO_TICKS(1000));
           sendMqttHasState();          
 #endif          
         }
@@ -194,10 +194,10 @@ static void mqttTask(void* parameter) {
     if (mqttConnected) {
       //Check if server sends a remote command
       checkForRemoteQuery();
-      if (mqttTaskDelay > 0 ) vTaskDelay(mqttTaskDelay / portTICK_RATE_MS);
+      if (mqttTaskDelay > 0) vTaskDelay(pdMS_TO_TICKS(mqttTaskDelay));
     } else { //Disconnected      
       LOG_WRN("Disconnected, wait..");
-      vTaskDelay(2000 / portTICK_RATE_MS);
+      vTaskDelay(pdMS_TO_TICKS(2000));
     }
   }
   mqttRunning = false;
@@ -210,7 +210,7 @@ void stopMqttClient() {
   if (mqtt_client == nullptr) return;
   if (mqttConnected){
     esp_mqtt_client_publish(mqtt_client, lwt_topic, "offline", 0, MQTT_LWT_QOS, MQTT_LWT_RETAIN);
-    vTaskDelay(1000 / portTICK_RATE_MS);
+    vTaskDelay(pdMS_TO_TICKS(1000));
   }
   ESP_ERROR_CHECK_WITHOUT_ABORT(esp_mqtt_client_stop(mqtt_client));
   ESP_ERROR_CHECK_WITHOUT_ABORT(esp_mqtt_client_destroy(mqtt_client));    
@@ -218,7 +218,7 @@ void stopMqttClient() {
   if ( mqttTaskHandle != NULL ) {
     LOG_VRB("Unlock task..");
     xTaskNotifyGive(mqttTaskHandle); //Unblock task
-    vTaskDelay(1500 / portTICK_RATE_MS);
+    vTaskDelay(pdMS_TO_TICKS(1500));
     LOG_VRB("Deleted task..?");
   }
   LOG_VRB("Exiting..");
@@ -383,7 +383,7 @@ void sendMqttHasDiscovery(){
   //Home Asssistant Camera
   sendHasEntities (hostName, "cam", "", "mdi:video", "camera", "still");
   mqttPublishPath("cmd", "still");
-  if (isCapturing) mqttPublishPath("record", "on");
+  if (isCapturing.load(std::memory_order_relaxed)) mqttPublishPath("record", "on");
   else mqttPublishPath("record", "off");
   mqttPublishPath("motion", "off"); 
 }

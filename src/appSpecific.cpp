@@ -22,7 +22,7 @@ static bool devHub = false;
 char AuxIP[MAX_IP_LEN];
 bool useUart = false; 
 int quality; // Variable to hold quality for RTSP frame
-volatile audioAction THIS_ACTION = PASS_ACTION;
+std::atomic<audioAction> THIS_ACTION = PASS_ACTION;
 static void stopRC();
 
 /************************ webServer callbacks *************************/
@@ -198,7 +198,7 @@ bool updateAppStatus(const char* variable, const char* value, bool fromUser) {
 #endif
 
     case murmur3_32("delete"):
-      stopPlayback = true;
+      stopPlayback.store(true, std::memory_order_relaxed);
       deleteFolderOrFile(value);
       break;
     case murmur3_32("record"):
@@ -812,7 +812,7 @@ void appSpecificWsHandler(const char* wsMsg) {
     case 'X':
 #if INCLUDE_AUDIO
       // stop remote mic stream
-      stopAudio = true;
+      stopAudio.store(true, std::memory_order_relaxed);
 #endif
     break;
     case 'C': 
@@ -1126,27 +1126,41 @@ void doAppPing(bool timeSynced) {
 bool appSetup() {
 #ifndef AUXILIARY
   LOG_INF("Selected board %s", CAM_BOARD);
-  if (saveFailure[0]) {
+  if (saveFailure[0] != '\0') {
+    // Format the failure message safely with bounds checking.
     snprintf(startupFailure, SF_LEN, STARTUP_FAIL "%s", saveFailure);
-    memcpy(startupFailure, saveFailure, SF_LEN);
-    saveFailure[0] = 0;
+    // Clear the original saveFailure buffer to prevent reuse.
+    saveFailure[0] = '\0';
     return false;
   } 
-  if (!prepCam()) return false;
+  
+  if (!prepCam()) {
+    return false;
+  }
+  
   startSustainTasks(); 
-  if (!prepRecording()) return false;
+  
+  if (!prepRecording()) {
+    // Note: startSustainTasks() was already called. 
+    // The caller must handle cleanup if this initialization fails.
+    return false;
+  }
 #else
   LOG_INF("AUXILIARY mode without camera");
 #endif
+
 #if INCLUDE_SMTP
   prepSMTP(); 
 #endif
+
 #if INCLUDE_FTP_HFS
   prepUpload();
 #endif
+
 #if INCLUDE_UART
   prepUart();
 #endif
+
 #if INCLUDE_PERIPH
   prepPeripherals();
  #if INCLUDE_MCPWM 
@@ -1154,35 +1168,42 @@ bool appSetup() {
  #endif
   stopRC();
 #endif
+
 #if INCLUDE_AUDIO
   prepAudio(); 
 #endif
+
 #if INCLUDE_TGRAM
   prepTelegram();
 #endif
+
 #if INCLUDE_I2C
   prepI2C();
  #if INCLUDE_TELEM
   prepTelemetry();
  #endif
 #endif
+
 #if INCLUDE_GPS
   prepGPS();
 #endif
+
 #if INCLUDE_DRONE
  #ifndef ESPNOW_RECEIVER
   prepUSB();
  #endif
 #endif
+
 #ifndef AUXILIARY
  #if INCLUDE_RTSP
   prepRTSP();
  #endif
 #else
  #if INCLUDE_DRONE
-////  prepDrone();
+  ////  prepDrone();
  #endif
 #endif
+
   return true;
 }
 
