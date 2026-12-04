@@ -25,18 +25,36 @@
   - T : Editable Text
   - X : Text input field not updated by app
 
-  s60sc 2022, 2024
+  s60sc 2022, 2024, 2026
+  with contributions from PoloB12
 */
 
 #include "appGlobals.h"
 #include <charconv> // Required for std::from_chars
 
-static std::vector<std::vector<std::string>> configs;
+using Entry = std::vector<std::string>;
+static std::vector<Entry> configs;
 static Preferences prefs; 
 static char appId[16];
 static char variable[FILE_NAME_LEN] = {0};
 static char value[IN_FILE_NAME_LEN] = {0};
 time_t currEpoch = 0;
+
+// the configs vector is shared by httpd (status JSON, saves), statusCheckTask
+// (download progress) and the ping task (extIP); sorting or a string reallocation during a read
+// could crash. Recursive because buildJsonString() -> updateAppStatus() -> updateConfigVect().
+static SemaphoreHandle_t cfgMutex() {
+  static SemaphoreHandle_t m = xSemaphoreCreateRecursiveMutex();
+  return m;
+}
+struct CfgLock {
+  CfgLock() { xSemaphoreTakeRecursive(cfgMutex(), portMAX_DELAY); }
+  ~CfgLock() { xSemaphoreGiveRecursive(cfgMutex()); }
+};
+
+static inline bool isPassKey(const std::string& k) {
+  return k.length() >= 5 && k.compare(k.length() - 5, 5, "_Pass") == 0;
+}
 
 /********************* generic Config functions ****************************/
 
@@ -56,8 +74,11 @@ static bool getNextKeyVal() {
 void showConfigVect() {
   for (const std::vector<std::string>& innerVector : configs) {
     // Print each element of the inner vector
-    for (const std::string& element : innerVector) esp_rom_printf("%s,", element.c_str());
-    esp_rom_printf("\n"); // Add a newline after each inner vector
+    for (const std::string& element : innerVector) {
+      LOG_RAW("%s,", element.c_str()); 
+      delay(10);
+    }
+    logLine(); // Add a newline after each inner vector
   }
 }
 
@@ -85,8 +106,12 @@ static int getKeyPos(const std::string& thisKey) {
 }
 
 bool updateConfigVect(const char* variable, const char* value) {
+  CfgLock lock;
   std::string thisKey(variable);
   std::string thisVal(value);
+  // passwords live only in NVS and their variables; the vector (served by /status)
+  // holds asterisks of the same length - the Wi-Fi password used to be in the /status response
+  if (isPassKey(thisKey)) thisVal.assign(thisVal.length(), '*');
   int keyPos = getKeyPos(thisKey);
   if (keyPos >= 0) {
     // update value unless read only, eg button
@@ -95,12 +120,13 @@ bool updateConfigVect(const char* variable, const char* value) {
       configs[keyPos][1] = thisVal;
       if (psramFound()) heap_caps_malloc_extmem_enable(MAX_RAM);
     }
-    return true;    
+    return true;
   }
   return false; 
 }
 
 bool retrieveConfigVal(const char* variable, char* value) {
+  CfgLock lock;
   std::string thisKey(variable);
   int keyPos = getKeyPos(thisKey);
   if (keyPos >= 0) {
@@ -113,10 +139,10 @@ bool retrieveConfigVal(const char* variable, char* value) {
   return false; 
 }
 
-static void loadVectItem(std::string_view keyValGrpLabel) {
+static bool loadVectItem(std::string_view keyValGrpLabel) {
   // Return early if input is empty to avoid unnecessary processing.
   if (keyValGrpLabel.empty()) {
-    return;
+    return false;
   }
 
   constexpr size_t tokens = 5;
@@ -141,7 +167,7 @@ static void loadVectItem(std::string_view keyValGrpLabel) {
   // Validate that exactly the expected number of tokens were found.
   if (count != tokens) {
     LOG_ERR("Unable to parse config line, len %u", static_cast<unsigned int>(keyValGrpLabel.length()));
-    return;
+    return false;
   }
 
   // Materialize views into owned strings for modification and storage.
@@ -166,14 +192,102 @@ static void loadVectItem(std::string_view keyValGrpLabel) {
     LOG_ERR("Config file entries: %u exceed max: %u", 
             static_cast<unsigned int>(configs.size() + 1), 
             static_cast<unsigned int>(MAX_CONFIGS));
-    return;
+    return false;
   }
 
   // Use move semantics to transfer ownership and avoid redundant string copies.
   configs.push_back({std::move(t0), std::move(t1), std::move(t2), std::move(t3), std::move(t4)});
+  return true;
+}
+
+static void saveConfigVect();
+
+static Entry splitRange(const char *b, const char *e) {
+  Entry fields;
+  const char *start = b;
+  for (const char *p = b; p < e; ++p) {
+    if (*p == DELIM) {
+      fields.emplace_back(start, p);
+      start = p + 1;
+    }
+  }
+  fields.emplace_back(start, e);
+  return fields;
+}
+
+static void stripWhitespace(std::string &s) {
+  s.erase(std::remove_if(s.begin(), s.end(), [](unsigned char c) { return std::isspace(c); }), s.end());
+}
+
+
+static void mergeDefaultConfigs() {
+  // compare entries that exist in built-in appConfig with configs vector containing configs.txt
+  // update entries that already exist, add any new entries, delete any obsolete entries
+  CfgLock lock;
+  if (psramFound()) heap_caps_malloc_extmem_enable(MIN_RAM);
+
+  // track obsolote entries for deletion
+  std::unordered_map<std::string, size_t> index;
+  index.reserve(configs.size());
+  for (size_t i = 0; i < configs.size(); ++i) index[configs[i][0]] = i;
+  std::vector<bool> seen(configs.size(), false);
+
+  const char *p = appConfig;
+  while (*p) {
+    // read each line of appConfig in turn
+    const char *lineEnd = p;
+    while (*lineEnd && *lineEnd != '\n') ++lineEnd;
+    const char *b = p;
+    const char *e = lineEnd;
+    while (b < e && std::isspace((unsigned char)*b)) ++b;
+    while (e > b && std::isspace((unsigned char)*(e - 1))) --e;
+    if (b < e) {
+      // valid appConfig line
+      Entry fields = splitRange(b, e);
+      if (fields.size() >= 2) {
+        auto it = index.find(fields[0]);
+        if (it != index.end()) {
+          // Existing key: overwrite all fields except the existing value
+          Entry &old = configs[it->second];
+          if (old.size() > 1 && !old[1].empty()) fields[1] = std::move(old[1]); // retain old value if present
+          else if (!ALLOW_SPACES) stripWhitespace(fields[1]); // use new value if no old value defined
+          old = std::move(fields);
+          seen[it->second] = true;
+        } else {
+          // New key - add
+          if (!ALLOW_SPACES) stripWhitespace(fields[1]);
+          std::string key = fields[0];            // copy before the move
+          configs.push_back(std::move(fields));
+          seen.push_back(true);
+          index.emplace(std::move(key), configs.size() - 1);
+        }
+      }
+    }
+    p = *lineEnd ? lineEnd + 1 : lineEnd;
+  }
+
+  // delete obsolete entries
+  size_t out = 0;
+  for (size_t i = 0; i < configs.size(); ++i) {
+    if (seen[i]) {
+      if (out != i) configs[out] = std::move(configs[i]);
+      ++out;
+    }
+  }
+  configs.resize(out);
+  configs.shrink_to_fit();
+
+  // sort and save updated vector to configs file
+  std::sort(configs.begin(), configs.end(), [] (
+    const std::vector<std::string> &a, const std::vector<std::string> &b) {
+    return a[0] < b[0];}
+  );
+  if (psramFound()) heap_caps_malloc_extmem_enable(MAX_RAM);
+  saveConfigVect();
 }
 
 static void saveConfigVect() {
+  CfgLock lock;
   File file = STORAGE.open(CONFIG_FILE_PATH, FILE_WRITE);
   char configLine[FILE_NAME_LEN + 101];
   int cfgCnt = 0;
@@ -201,9 +315,11 @@ static bool loadConfigVect() {
   configs.reserve(MAX_CONFIGS);
   // extract each config line from file
   File file = STORAGE.open(CONFIG_FILE_PATH, FILE_READ);
+  bool res = true;
   while (file.available()) {
     String configLineStr = file.readStringUntil('\n');
-    if (configLineStr.length()) loadVectItem(configLineStr.c_str());
+    if (configLineStr.length()) res = loadVectItem(configLineStr.c_str());
+    if (!res) break;
   } 
   // sort vector by key (element 0 in row)
   std::sort(configs.begin(), configs.end(), [] (
@@ -261,7 +377,7 @@ static bool loadPrefs() {
   } 
 
   prefs.getString("ST_Pass", ST_Pass, MAX_PWD_LEN);
-  updateConfigVect("ST_Pass", ST_Pass);
+  updateConfigVect("ST_Pass", ST_Pass); // stored masked (see updateConfigVect)
   prefs.getString("AP_Pass", AP_Pass, MAX_PWD_LEN);
   prefs.getString("Auth_Pass", Auth_Pass, MAX_PWD_LEN); 
 #if INCLUDE_FTP_HFS
@@ -664,6 +780,9 @@ void updateStatus(const char* variable, const char* _value, bool fromUser) {
     case murmur3_32("wifiTimeoutSecs"):
       wifiTimeoutSecs = intVal;
       break;
+    case murmur3_32("wifiPower"):
+      wifiPower = (bool)intVal;
+      break;
     case murmur3_32("usePing"):
       usePing = (intVal != 0);
       break;
@@ -737,77 +856,106 @@ void updateStatus(const char* variable, const char* _value, bool fromUser) {
   }
 }
 
+// JSON is built with bounds and escaping. Unbounded sprintf of ~60 user supplied
+// values (and quotes inside them) could overrun the 4 KB buffer or produce invalid JSON.
+static char* jsonEsc(char* p, char* end, const char* s) {
+  while (*s && p < end - 6) {
+    unsigned char c = (unsigned char)*s++;
+    if (c == '"' || c == '\\') { *p++ = '\\'; *p++ = (char)c; }
+    else if (c < 0x20) p += snprintf(p, end - p, "\\u%04x", c);
+    else *p++ = (char)c;
+  }
+  return p;
+}
+
+static char* jsonFmt(char* p, char* end, const char* fmt, ...) {
+  if (p >= end) return end;
+  va_list ap;
+  va_start(ap, fmt);
+  int n = vsnprintf(p, end - p, fmt, ap);
+  va_end(ap);
+  if (n < 0) return p;
+  return (n >= end - p) ? end : p + n;
+}
+
+static char* jsonPair(char* p, char* end, const char* key, const char* val) {
+  p = jsonFmt(p, end, "\"%s\":\"", key);
+  p = jsonEsc(p, end, val);
+  return jsonFmt(p, end, "\",");
+}
+
 void buildJsonString(uint8_t filter) {
-  // called from statusHandler() to build json string with current status to return to browser 
+  // called from statusHandler() to build json string with current status to return to browser
+  CfgLock lock;
   char* p = jsonBuff;
+  char* end = jsonBuff + JSON_BUFF_LEN - 2; // room for closing '}' and terminator
   *p++ = '{';
   if (filter < 2) {
     // build json string for main page refresh
     p = buildAppJsonString((bool)filter);
-    p += sprintf(p, "\"cfgGroup\":\"-1\",");
+    p = jsonFmt(p, end, "\"cfgGroup\":\"-1\",");
     // generic footer
-    currEpoch = getEpoch(); 
-    p += sprintf(p, "\"clockUTC\":\"%lu\",", (uint32_t)currEpoch); 
+    currEpoch = getEpoch();
+    p = jsonFmt(p, end, "\"clockUTC\":\"%lu\",", (uint32_t)currEpoch);
     char timeBuff[20];
     strftime(timeBuff, 20, "%Y-%m-%d %H:%M:%S", localtime(&currEpoch));
-    p += sprintf(p, "\"clock\":\"%s\",", timeBuff);
+    p = jsonFmt(p, end, "\"clock\":\"%s\",", timeBuff);
     formatElapsedTime(timeBuff, millis()); // rolls over after 49.7 days due to max uint32
-    p += sprintf(p, "\"up_time\":\"%s\",", timeBuff);   
-    p += sprintf(p, "\"free_heap\":\"%s\",", fmtSize(ESP.getFreeHeap()));    
-    p += sprintf(p, "\"wifi_rssi\":\"%i dBm\",", netRSSI() );  
+    p = jsonFmt(p, end, "\"up_time\":\"%s\",", timeBuff);
+    p = jsonFmt(p, end, "\"free_heap\":\"%s\",", fmtSize(ESP.getFreeHeap()));
+    p = jsonFmt(p, end, "\"wifi_rssi\":\"%i dBm\",", netRSSI() );
     if (!filter) {
       // populate first part of json string from config vect
-      for (const auto& row : configs) 
-        p += sprintf(p, "\"%s\":\"%s\",", row[0].c_str(), row[1].c_str());
-      p += sprintf(p, "\"logType\":\"%d\",", logType);
-      // passwords stored in prefs on NVS 
-      p += sprintf(p, "\"ST_Pass\":\"%.*s\",", strlen(ST_Pass), FILLSTAR);
-      p += sprintf(p, "\"AP_Pass\":\"%.*s\",", strlen(AP_Pass), FILLSTAR);
-      p += sprintf(p, "\"Auth_Pass\":\"%.*s\",", strlen(Auth_Pass), FILLSTAR);
+      for (const auto& row : configs)
+        if (!isPassKey(row[0])) p = jsonPair(p, end, row[0].c_str(), row[1].c_str());
+      p = jsonFmt(p, end, "\"logType\":\"%d\",", logType);
+      // passwords stored in prefs on NVS
+      p = jsonFmt(p, end, "\"ST_Pass\":\"%.*s\",", strlen(ST_Pass), FILLSTAR);
+      p = jsonFmt(p, end, "\"AP_Pass\":\"%.*s\",", strlen(AP_Pass), FILLSTAR);
+      p = jsonFmt(p, end, "\"Auth_Pass\":\"%.*s\",", strlen(Auth_Pass), FILLSTAR);
 #if INCLUDE_FTP_HFS
-      p += sprintf(p, "\"FS_Pass\":\"%.*s\",", strlen(FS_Pass), FILLSTAR);
+      p = jsonFmt(p, end, "\"FS_Pass\":\"%.*s\",", strlen(FS_Pass), FILLSTAR);
 #endif
 #if INCLUDE_SMTP
-      p += sprintf(p, "\"SMTP_Pass\":\"%.*s\",", strlen(SMTP_Pass), FILLSTAR);
+      p = jsonFmt(p, end, "\"SMTP_Pass\":\"%.*s\",", strlen(SMTP_Pass), FILLSTAR);
 #endif
 #if INCLUDE_MQTT
-      p += sprintf(p, "\"mqtt_user_Pass\":\"%.*s\",", strlen(mqtt_user_Pass), FILLSTAR);
+      p = jsonFmt(p, end, "\"mqtt_user_Pass\":\"%.*s\",", strlen(mqtt_user_Pass), FILLSTAR);
 #endif
 #if INCLUDE_RTSP
-      p += sprintf(p, "\"RTSP_Pass\":\"%.*s\",", strlen(RTSP_Pass), FILLSTAR);
+      p = jsonFmt(p, end, "\"RTSP_Pass\":\"%.*s\",", strlen(RTSP_Pass), FILLSTAR);
 #endif
       // session constants
-      p += sprintf(p, "\"fw_version\":\"%s\",", APP_VER); 
-      p += sprintf(p, "\"macAddressEfuse\":\"%012llX\",", ESP.getEfuseMac() ); 
-      p += sprintf(p, "\"macAddressWiFi\":\"%s\",", netMacAddress() ); 
-      p += sprintf(p, "\"extIP\":\"%s\",", extIP); 
-      p += sprintf(p, "\"httpPort\":\"%u\",", HTTP_PORT); 
-      p += sprintf(p, "\"httpsPort\":\"%u\",", HTTPS_PORT);
-      p += sprintf(p, "\"ip\":\"%s\",", formatIPstr());
+      p = jsonFmt(p, end, "\"fw_version\":\"%s\",", APP_VER);
+      p = jsonFmt(p, end, "\"macAddressEfuse\":\"%012llX\",", ESP.getEfuseMac() );
+      p = jsonFmt(p, end, "\"macAddressWiFi\":\"%s\",", netMacAddress() );
+      p = jsonFmt(p, end, "\"extIP\":\"%s\",", extIP);
+      p = jsonFmt(p, end, "\"httpPort\":\"%u\",", HTTP_PORT);
+      p = jsonFmt(p, end, "\"httpsPort\":\"%u\",", HTTPS_PORT);
+      p = jsonFmt(p, end, "\"ip\":\"%s\",", formatIPstr());
     }
   } else {
     // build json string for requested config group
     updateAppStatus("custom", "");
     uint8_t cfgGroup = filter - 10; // filter number is length of url query string, config group number is length of string - 10
-    p += sprintf(p, "\"cfgGroup\":\"%u\",", cfgGroup);
-    char pwdHide[MAX_PWD_LEN] = {0};  // used to replace password value with asterisks
+    p = jsonFmt(p, end, "\"cfgGroup\":\"%u\",", cfgGroup);
     for (const auto& row : configs) {
       if (atoi(row[2].c_str()) == cfgGroup) {
-        int valSize = (int)row[1].length();
-        if (valSize < sizeof(pwdHide)) {
-          strncpy(pwdHide, FILLSTAR, valSize); 
-          pwdHide[valSize] = 0;
-        }
         // for each config item, list - key:value, key:label text, key:type identifier
-        p += sprintf(p, "\"%s\":\"%s\",\"lab%s\":\"%s\",\"typ%s\":\"%s\",", row[0].c_str(),
-          row[0].find("_Pass") == std::string::npos ? row[1].c_str() : pwdHide, row[0].c_str(), 
-          row[4].c_str(), row[0].c_str(), row[3].c_str()); 
+        std::string val = isPassKey(row[0]) ? std::string(row[1].length(), '*') : row[1];
+        p = jsonPair(p, end, row[0].c_str(), val.c_str());
+        p = jsonFmt(p, end, "\"lab%s\":\"", row[0].c_str());
+        p = jsonEsc(p, end, row[4].c_str());
+        p = jsonFmt(p, end, "\",\"typ%s\":\"", row[0].c_str());
+        p = jsonEsc(p, end, row[3].c_str());
+        p = jsonFmt(p, end, "\",");
       }
     }
   }
+  if (p >= end) LOG_ERR("jsonBuff full, status truncated");
+  if (p > jsonBuff + 1 && *(p - 1) == ',') p--; // overwrite final comma
+  *p++ = '}';
   *p = 0;
-  *(--p) = '}'; // overwrite final comma
-  if (p - jsonBuff >= JSON_BUFF_LEN) LOG_ERR("jsonBuff overrun by: %u bytes", (p - jsonBuff) - JSON_BUFF_LEN);
 }
 
 void initStatus(int cfgGroup, int delayVal) {
@@ -818,11 +966,31 @@ void initStatus(int cfgGroup, int delayVal) {
   }
 }
 
+static bool generatedDefaults() {
+  // add generated fields not in appConfig
+  File file = STORAGE.open(CONFIG_FILE_PATH, FILE_APPEND);
+  if (file) {
+    sprintf(hostName, "%s_%012llX", APP_NAME, ESP.getEfuseMac());
+    char cfg[100];
+    sprintf(cfg, "appId~%s~99~T~na\n", APP_NAME);
+    file.write((uint8_t*)cfg, strlen(cfg));
+    sprintf(cfg, "hostName~%s~%d~T~Device host name\n", hostName, HOSTNAME_GRP);
+    file.write((uint8_t*)cfg, strlen(cfg));
+    sprintf(cfg, "AP_SSID~%s~0~T~AP SSID name\n", hostName);
+    file.write((uint8_t*)cfg, strlen(cfg));
+    sprintf(cfg, "cfgVer~%u~99~T~na\n", CFG_VER);
+    file.write((uint8_t*)cfg, strlen(cfg));
+    file.close();
+    return true;
+  } else LOG_WRN("Failed to update file %s", CONFIG_FILE_PATH);
+  return false;
+}
+
 static bool checkConfigFile() {
   // check config file exists
   File file;
   if (!STORAGE.exists(CONFIG_FILE_PATH)) {
-    // create from default in appGlobals.h
+    // create new file from default in appGlobals.cpp
     file = STORAGE.open(CONFIG_FILE_PATH, FILE_WRITE);
     if (file) {
       // apply initial defaults
@@ -834,23 +1002,15 @@ static bool checkConfigFile() {
         p += toWrite;
         cfgLen -= toWrite;
       }
-      sprintf(hostName, "%s_%012llX", APP_NAME, ESP.getEfuseMac());
-      char cfg[100];
-      sprintf(cfg, "appId~%s~99~~na\n", APP_NAME);
-      file.write((uint8_t*)cfg, strlen(cfg));
-      sprintf(cfg, "hostName~%s~%d~T~Device host name\n", hostName, HOSTNAME_GRP);
-      file.write((uint8_t*)cfg, strlen(cfg));
-      sprintf(cfg, "AP_SSID~%s~0~T~AP SSID name\n", hostName);
-      file.write((uint8_t*)cfg, strlen(cfg));
-      sprintf(cfg, "cfgVer~%u~99~T~na\n", CFG_VER);
-      file.write((uint8_t*)cfg, strlen(cfg));
       file.close();
-      LOG_INF("Created %s from local store", CONFIG_FILE_PATH);
-      return true;
-    } else {
-      LOG_WRN("Failed to create file %s", CONFIG_FILE_PATH);
-      return false;
+      // add generated data
+      if (generatedDefaults()) {
+        LOG_INF("Created %s from local store", CONFIG_FILE_PATH);
+        return true;
+      } 
     }
+    LOG_WRN("Failed to create file %s", CONFIG_FILE_PATH);
+    return false;
   }
 
   // file exists, check if valid
@@ -862,24 +1022,43 @@ static bool checkConfigFile() {
   } else {
     // check file contents are valid
     loadConfigVect();
-    if (!retrieveConfigVal("cfgVer", appId)) goodFile = false; // obsolete config file
-    else if (atoi(appId) != CFG_VER) goodFile = false; // outdated config file
-    if (!goodFile) LOG_WRN("Delete old %s", CONFIG_FILE_PATH);
-    else {
+    delay(100);
+    retrieveConfigVal("appId", appId);
+
+    if (strcmp(appId, APP_NAME)) {
       // cleanup storage if config file for different app
-      retrieveConfigVal("appId", appId);
-      if (strcmp(appId, APP_NAME)) {
-        LOG_WRN("Delete invalid %s, expected %s, got %s", CONFIG_FILE_PATH, APP_NAME, appId);
-        savePrefs(false);
-        goodFile = false;
+      LOG_WRN("Delete invalid %s, expected %s, got %s", CONFIG_FILE_PATH, APP_NAME, appId);
+      savePrefs(false);
+      goodFile = false;
+    }
+    if (goodFile) {
+      if (!retrieveConfigVal("cfgVer", appId)) {
+        goodFile = false; // obsolete config file
+        LOG_WRN("Delete obsolete %s", CONFIG_FILE_PATH);
+      } else if (atoi(appId) != CFG_VER) {
+        // outdated config file, update it
+        mergeDefaultConfigs();
+        saveConfigVect();
+        generatedDefaults();
+        LOG_INF("Updated old %s", CONFIG_FILE_PATH);
       }
     }
     configs.clear();
   }
   file.close();
   if (!goodFile) {
+#ifdef IS_ADBLOCKER
+    // keep the user's custom block/allow list across a config reset
+    if (STORAGE.exists(CUSTOM_FILE_PATH)) STORAGE.rename(CUSTOM_FILE_PATH, CUSTOM_FILE_NAME);
+#endif
     deleteFolderOrFile(DATA_DIR);
     STORAGE.mkdir(DATA_DIR);
+#ifdef IS_ADBLOCKER
+    if (STORAGE.exists(CUSTOM_FILE_NAME)) {
+      STORAGE.rename(CUSTOM_FILE_NAME, CUSTOM_FILE_PATH);
+      LOG_INF("Kept %s across config reset", CUSTOM_FILE_PATH);
+    }
+#endif
   }
   return goodFile;
 }

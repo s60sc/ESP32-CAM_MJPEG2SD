@@ -52,7 +52,7 @@ static const char* clientName[128] = {
   "OV2640", "OV2640", "", "", "", "", "", "", "MPUxxxx/DS3231", "MPUxxxx", "", "", "", "", "", "",
   "", "", "", "", "", "", "MS5611/BMx280", "BMx280/MS5611", "OV5640", "OV5640", "", "", "", "", "", ""};
 
-static bool prepI2Cdevices();
+static void prepI2Cdevices();
 
 /********************* Generic I2C Utilities ***********************/
 
@@ -127,13 +127,12 @@ bool shareI2C(int sdaShare, int sclShare) {
   return isShared;
 }
 
-bool prepI2C() {
-  // start I2C port if not shared then prep I2C peripherals
+static bool setupI2C0() {
+  // start I2C0 port if not shared
   if (I2C0sda == I2C0scl) {
-    LOG_ALT("I2C0 pins not defined: %d, %d", I2C0sda, I2C0scl);
+    LOG_WRN("I2C0 pins not defined: %d, %d", I2C0sda, I2C0scl);
     return false;
   }
-  // start I2C0
   if (!isShared) {
     Wire.begin(I2C0sda, I2C0scl);  // Join I2C bus as master
     Wire.setClock(I2C0_CLOCK_HZ);  // default 100kHz, max 400kHz
@@ -142,20 +141,35 @@ bool prepI2C() {
       Wire.getClock() / 1000, I2C0sda, I2C0scl);
   I2C0devices = 0;
   scanI2C(0, &Wire);
+  return I2C0devices > 0 ? true : false;
+}
 
-#if !defined(CONFIG_IDF_TARGET_ESP32C3)
-  // start I2C1 if required (pins defined)
-  if (I2C1sda != I2C1scl) {
-    // I2C1 pins defined
-    Wire1.begin(I2C1sda, I2C1scl);  // Join I2C bus as master
-    Wire1.setClock(I2C1_CLOCK_HZ);  // default 100kHz, max 400kHz
-    LOG_INF("I2C1 initialised at %ldkHz using pins SDA: %d, SCL: %d", Wire.getClock() / 1000, I2C1sda, I2C1scl);
-    I2C1devices = 0;
-    scanI2C(1, &Wire1);
+static bool setupI2C1() {
+  // start I2C1 port if not EXP32C3
+#if defined(CONFIG_IDF_TARGET_ESP32C3)
+  return false;
+#else
+  // start I2C1 if pins defined
+  if (I2C1sda == I2C1scl) {
+    LOG_WRN("I2C1 pins not defined: %d, %d", I2C1sda, I2C1scl);
+    return false;
   }
+  // I2C1 pins defined
+  Wire1.begin(I2C1sda, I2C1scl);  // Join I2C bus as master
+  Wire1.setClock(I2C1_CLOCK_HZ);  // default 100kHz, max 400kHz
+  LOG_INF("I2C1 initialised at %ldkHz using pins SDA: %d, SCL: %d", Wire.getClock() / 1000, I2C1sda, I2C1scl);
+  I2C1devices = 0;
+  scanI2C(1, &Wire1);
+  return I2C1devices > 0 ? true : false;
 #endif
+}
 
-  return prepI2Cdevices();
+bool prepI2C() {
+  if (!setupI2C0() && !setupI2C1()) {
+    LOG_WRN("No I2C devices available");
+    return false;
+  } else prepI2Cdevices();
+  return true;
 }
 
 
@@ -460,46 +474,61 @@ static float getMagneticDeclination() {
   return jsonVal[0] ? sign * angle : LOCAL_MAG_DECLINATION; // in degrees
 }
 
+static float m00, m01, m10, m11;   // vehicle x = m00*sx + m01*sy, vehicle y = m10*sx + m11*sy
+
+#ifdef GY91_ORIENTATION
+void setGY91orientation() {
+  // direction Gy-91 MPU9250 X axis is facing relative to host forward motion
+  switch (GY91_ORIENTATION) {
+    case 0: m00 = 1; m01 = 0; m10 = 0; m11 = 1; break; // forward 
+    case 1: m00 = 0; m01 = -1; m10 = 1; m11 = 0; break; // right
+    case 2: m00 = -1; m01 = 0; m10 = 0; m11= -1; break; // rear
+    case 3: m00 = 0; m01 = 1; m10 = -1; m11 = 0; break; // left
+  }
+}
+#endif
+
+static inline float fastAtan2(float y, float x) {   
+  // error under 0.1 deg
+  float ax = fabsf(x), ay = fabsf(y);
+  float mx = fmaxf(ax, ay), mn = fminf(ax, ay);
+  if (mx == 0.0f) return 0.0f;
+  float a = mn / mx, s = a * a;
+  float r = ((-0.0464964749f * s + 0.15931422f) * s - 0.327622764f) * s * a + a;
+  if (ay > ax) r = 1.57079637f - r;
+  if (x < 0.0f) r = 3.14159274f - r;
+  return (y < 0.0f) ? -r : r;
+}
+
 float* updateMPU9250data() {
   // get data from MPU9250 and return as array
-  // only some functions obtained
   if (MPU9250ok) {
-    xyzFloat a = mpu->getGValues(); // acc
-    if (a.x > 1.0) a.x = 1.0;
-    else if(a.x < -1.0) a.x = -1.0;
-    float angleX = (asin(a.x)) * RAD_TO_DEG; 
-    if (a.y > 1.0) a.y = 1.0;
-    else if (a.y < -1.0) a.y = -1.0;
-    float angleY = (asin(a.y)) * RAD_TO_DEG;
-    if (a.z > 1.0) a.z = 1.0;
-    else if(a.z < -1.0) a.z = -1.0;
-    float angleZ = (asin(a.z)) * RAD_TO_DEG;
-    
-    mpuData[0] = (atan2(-angleX, sqrt(abs((angleY*angleY + angleZ*angleZ))))*180.0)/PI; // acc Pitch angle
-    mpuData[1] = (atan2(angleY, angleZ)*180.0)/PI; // acc Roll angle
-    mpuData[3] = mpu->getTemperature();  // celsius
-    xyzFloat g = mpu->getGyrValues(); // gyro
-    mpuData[4] = g.x;
-    mpuData[5] = g.y;
-    mpuData[6] = g.z;
-    mpuData[7] = a.x;
-    mpuData[8] = a.y;
-    mpuData[9] = a.z; // acc vertical acceleration
-    mpuData[10] = mpu->getResultantG(a);
+    xyzFloat s = mpu->getGValues();
+    xyzFloat sg = mpu->getGyrValues();
+
+    float ax = m00*s.x + m01*s.y;
+    float ay = m10*s.x + m11*s.y;
+    float az = s.z;
+    float gx = m00*sg.x + m01*sg.y;
+    float gy = m10*sg.x + m11*sg.y;
+    float gz = sg.z;
+    float yz2 = ay*ay + az*az;
+
+    mpuData[0] = fastAtan2(-ax, sqrtf(yz2)) * RAD_TO_DEG;  // pitch
+    mpuData[1] = fastAtan2(ay, az) * RAD_TO_DEG;  // roll
+    mpuData[3] = mpu->getTemperature();
+    mpuData[4] = gx;  
+    mpuData[5] = gy;  
+    mpuData[6] = gz;
+    mpuData[7] = ax;  
+    mpuData[8] = ay;  
+    mpuData[9] = az;
+    mpuData[10] = sqrtf(yz2 + ax*ax); // resultantG(a);
 #if !INCLUDE_DRONE
     xyzFloat m = mpu->getMagValues();
     // Assumes X = East, Y = North, Z = vertical and device level (not tilted)
     const float degrees = atan2(m.x, m.y) * 180 / PI;
     mpuData[2] = magDecl + fmod(fmod(degrees, 360.0f) + 360.0f, 360.0f); // compass north
-#endif
-#ifdef GY91_BACKWARD 
-      // horizontal angles reversed
-      mpuData[0] = -mpuData[0];
-      mpuData[1] = -mpuData[1];
-      mpuData[4] = -mpuData[4];
-      mpuData[5] = -mpuData[5];
-      mpuData[7] = -mpuData[7];
-      mpuData[8] = -mpuData[8];
 #endif
   }
   return mpuData;
@@ -512,8 +541,7 @@ static bool setupMPU9250(int whichI2c = 0) {
     else mpu = (MPUaddr) == MPUxxxx_HIGH ? &mpuHi_1 : &mpuLo_1; // I2C1
 #endif
     if (mpu->init()) {
-      // calibration - drone needs to be level and still
-      delay(1000);
+      delay(1000);  // calibration period - drone needs to be level and still
       mpu->autoOffsets();
       mpu->enableGyrDLPF();
       mpu->setGyrDLPF(MPU9250_DLPF_2);           // 92Hz filter bandwidth
@@ -662,10 +690,8 @@ static bool tofOK[2] = {false, false};
 
 static bool setupTOF(uint8_t whichI2C = 0) {
   if (deviceStatus[TOF_ADDR]) {
-#if !defined(CONFIG_IDF_TARGET_ESP32C3)
     if (whichI2C == 0) tofOK[0] = tof[0].begin(Wire);
     else tofOK[1] = tof[1].begin(Wire1);
-#endif
     tofOK[whichI2C] = !tofOK[whichI2C]; // as return of 0 is good
     if (tofOK[whichI2C]) {
       tof[whichI2C].setDistanceModeLong();
@@ -1148,35 +1174,33 @@ bool checkI2Cdevice(const char* devName) {
   return false;
 }
 
-static bool prepI2Cdevices() {
+static void prepI2Cdevices() {
   // setup available I2C devices 
-  bool res = false;
-  if (I2C0devices == 0) LOG_WRN("No I2C0 devices connected");
-  else {
 #if USE_SSD1306
-    setupOled();
+  setupOled();
 #endif
 #if USE_BMx280
-    setupBMx();
+  setupBMx();
 #endif
 #if USE_VL53L1X
-    setupTOF();
+ #if USE_DRONE && !defined(AUXILIARY)
+  setupTOF(1);
+ #else
+  setupTOF(0);
+ #endif
 #endif
 #if USE_MPU
-    setupMPU();
+  setupMPU();
 #endif
 #if USE_DS3231
-    setupRTC();
+  setupRTC();
 #endif
 #if USE_LCD1602
-    setupLCD1602();
+  setupLCD1602();
 #endif
 #if !INCLUDE_DRONE && defined(IS_POLLABLE)
-    startPollTask();
+  startPollTask();
 #endif
-    res = true;
-  }
-  return res;
 }
 
 #endif // INCLUDE_I2C

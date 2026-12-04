@@ -129,12 +129,8 @@ bool startStorage() {
     // Yield to scheduler to prevent Task Watchdog timeout before slow operation
     vTaskDelay(pdMS_TO_TICKS(1));
     res = prepSD_MMC();
-    if (res) {
-	listFolder(DATA_DIR);
-	}
-    else {
-	snprintf(startupFailure, SF_LEN, STARTUP_FAIL "Check SD card inserted");
-	}
+    if (res) listFolder(DATA_DIR);
+    else snprintf(startupFailure, SF_LEN, STARTUP_FAIL "Check SD card inserted");
     debugMemory("startStorage");
     return res; 
   }
@@ -157,9 +153,7 @@ bool startStorage() {
       vTaskDelay(pdMS_TO_TICKS(1));
       res = LittleFS.begin(formatIfMountFailed);
       // create data folder if not present
-      if (res) {
-	  LittleFS.mkdir(DATA_DIR);
-	  }
+      if (res) LittleFS.mkdir(DATA_DIR);
     }
 #endif
 #ifdef _FATFS_H_
@@ -169,9 +163,7 @@ bool startStorage() {
       vTaskDelay(pdMS_TO_TICKS(1));
       res = FFat.begin(formatIfMountFailed);
       // create data folder if not present
-      if (res && !FFat.exists(DATA_DIR)) {
-	  FFat.mkdir(DATA_DIR);
-	  }
+      if (res && !FFat.exists(DATA_DIR)) FFat.mkdir(DATA_DIR);
     }
 #endif
   }
@@ -483,7 +475,7 @@ esp_err_t downloadFile(File& df, httpd_req_t* req) {
 bool formatSDcard() {
   // format SD card, erases existing content
   // can take some time to complete
-  // invoke from url: <cam ip>/control?formatSD=1
+  // invoke from url: <cam ip>/control?formatsd=1
   LOG_INF("Format the SD card, wait ...");
   char drv[3] = {'0', ':', 0};
   const size_t workbuf_size = 4096;

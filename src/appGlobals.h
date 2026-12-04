@@ -10,7 +10,6 @@
 
 #include "globals.h"
 #include "ESP32-CAM_MJPEG2SD.h"
-#include <atomic>
 
 // User's ESP32C3 board (auxiliary only)
 #if defined(CONFIG_IDF_TARGET_ESP32C3)
@@ -26,19 +25,41 @@
 #endif
 #include "camera_pins.h"
 
-#if INCLUDE_DRONE
+#define APP_VER "10.10.4"
+#define CFG_VER 43 // to determine if newer data files need to be loaded
+
+#if INCLUDE_DRONE // camDrone.cpp, opticalFlow.cpp, usbDS4.cpp
+//// #define ESPNOW_RECEIVER  // comment out to use USB DS4 on MJPEG2SD device for testing rather than via ESP-NOW
  #define INCLUDE_DS4 true
  #ifdef ESPNOW_RECEIVER
   #define INCLUDE_USBHOST false
- # else
+ #else
   #ifndef AUXILIARY
-    #define INCLUDE_USBHOST true
+   #define INCLUDE_USBHOST true
   #endif
  #endif // ESPNOW_RECEIVER
 #endif // INCLUDE_DRONE
 
-#define APP_VER "10.10.3"
-#define CFG_VER 42 // to determine if newer data files need to be loaded
+#if INCLUDE_DRONE
+ // drone specific peripherals
+ #define INCLUDE_UART true
+ #define INCLUDE_I2C true
+ #define USE_VL53L1X false
+ #ifdef AUXILIARY
+  #define GY91_BACKWARD  // comment out if GY-91 mounted with X axis forward
+  #define USE_MPU true 
+  #define USE_BMx280 true
+  #define INCLUDE_PERIPH true
+  #ifdef ARDUINO_USB_CDC_ON_BOOT
+   #define INCLUDE_GNSS false // as UART0 being using as USB port
+  #else
+   #define INCLUDE_GNSS true 
+  #endif
+ #else
+  // cam 
+  #define INCLUDE_RTSP true 
+ #endif // AUXILIARY
+#endif // INCLUDE_DRONE
 
 #define DEBUG_MEM false // leave as false
 #define FLUSH_DELAY 0 // for debugging crashes
@@ -139,7 +160,7 @@
 #define CHECK_STACK_SIZE (1024 * 5)
 #define DRONE_STACK_SIZE (1024 * 4)
 #define LED_STACK_SIZE (1024 * 2)
-#define ESPNOW_STACK_SIZE (1024 * 2)
+#define ESPNOW_STACK_SIZE (1024 * 3)
 
 // task priorities
 #define CAPTURE_PRI 6
@@ -207,6 +228,7 @@ void finishAudioRecord(bool isValid);
 float* getBMx280();
 float* getGNSSdata();
 float* getMPUdata();
+void getNocturnal();
 uint16_t getTofData(uint8_t whichI2C = 0);
 mjpegStruct getNextFrame(bool firstCall = false);
 bool getPIRval();
@@ -233,7 +255,7 @@ void setCamPan(int panVal);
 void setCamTilt(int tiltVal);
 uint8_t setFPS(uint8_t val);
 uint8_t setFPSlookup(uint8_t val);
-void setLamp(DevStatus s, uint8_t lampVal);
+void setLamp(DevStatus s, uint8_t lampLevel);
 void setLamp(DevStatus s, Brightness b);
 void setLightsRC(bool lightsOn);
 void setSteering(int steerVal);
@@ -266,6 +288,8 @@ void keepFrame(camera_fb_t* fb);
 
 #if INCLUDE_DRONE
 
+enum FlightMode { MODE_HEIGHT_HOLD, MODE_POSITION_HOLD, MODE_HOVER, MODE_STATIONARY };
+
 // DS4 controller data used for UART and ESP_NOW
 struct AppControllerPacket {
   uint8_t command;   // 'F' indicates command for drone
@@ -278,13 +302,18 @@ struct AppControllerPacket {
 using AppDataPacket = AppControllerPacket;
 
 void appControllerCommand(const AppControllerPacket &p);
+bool espNowConnect();
 void espNowLinkLost();
 void espNowLinkRestored();
+bool espNowPrep();
+void espNowCommand(const AppDataPacket &p);
 void opticalFlow(const uint8_t* currBuff, size_t inWidth, size_t inHeight);
 bool prepDrone();
 bool prepUSB();
+void processControllerCommand(const AppControllerPacket &p);
 void releaseDS4inputs();
-void sendCommandEspNow(const AppDataPacket &p);
+void setDronePinout();
+void setGY91orientation();
 void showControllerCommand(const AppControllerPacket &p);
 #endif
 
@@ -319,14 +348,15 @@ extern bool forceRecord; // Recording enabled by rec button or dashcam slider
 extern uint8_t FPS;
 extern uint8_t fsizePtr; // index to frameData[] for record
 extern std::atomic<bool> isCapturing;
-extern uint8_t lightLevel;  
+extern uint8_t lightLevel;
 extern uint8_t lampLevel;  
 extern int micGain;
 extern int8_t ampVol;
 extern uint8_t minSeconds; // default min video length (includes moveStopSecs time)
 extern float motionVal;  // motion sensitivity setting - min percentage of changed pixels that constitute a movement
 extern uint8_t nightSwitch; // initial white level % for night/day switching
-extern bool nightTime; 
+extern bool nightTime;
+extern bool setGetNocturnal;
 extern std::atomic<bool> stopPlayback;
 extern bool useMotion; // whether to use camera for motion detection (with motionDetect.cpp)  
 extern uint8_t colorDepth;

@@ -91,12 +91,11 @@ static bool wgetFile(const char* filePath) {
   // download required data file from github repository and store
   bool res = false;
   if (!STORAGE.exists(filePath)) {
-    bool isSecure = false;
+    // HTTPS only - a plain HTTP fallback let a MITM plant the web UI's JavaScript
+    bool isSecure = true;
     NetworkClientSecure sclient;
     NetworkClient pclient;
-    if (remoteServerConnect(sclient, GITHUB_HOST, HTTPS_PORT, SETASSIST)) isSecure = true;
-    else if (remoteServerConnect(pclient, GITHUB_HOST, HTTP_PORT, SETASSIST)) isSecure = false;
-    else return false; // failed to make connection
+    if (!remoteServerConnect(sclient, GITHUB_HOST, HTTPS_PORT, SETASSIST)) return false; // failed to make connection
 
     char downloadURL[150];
     snprintf(downloadURL, 150, "%s%s", GITHUB_PATH, filePath);
@@ -136,17 +135,26 @@ static bool wgetFile(const char* filePath) {
   return res;
 }
 
+static uint32_t lastDataFileTry = 0;
+
 static void checkDataFilesTask(void* parameter) {
   // try and get get each remote file in turn
-  wgetFile(COMMON_JS_PATH); 
+  bool ok = wgetFile(COMMON_JS_PATH);
   delay(100);
-  wgetFile(INDEX_PAGE_PATH);
+  ok = wgetFile(INDEX_PAGE_PATH) && ok;
   delay(100);
-  appDataFiles(); 
+  appDataFiles();
   if (abandonDL) {
     snprintf(startupFailure, SF_LEN, STARTUP_FAIL "Insufficient memory to download /data folder files, OTA files from local folder");
     LOG_WRN("%s", startupFailure);
-  } else doRestart("Restart after web file download");
+  } else if (ok) doRestart("Restart after web file download");
+  else {
+    // local change: no restart loop while GitHub/internet is unreachable; the app keeps running, retry later
+    LOG_WRN("Web file download failed, retry in 5 min");
+    lastDataFileTry = millis();
+    dataFilesChecked = true; // let startup continue without the web UI files
+  }
+  checkDataHandle = NULL;
   vTaskDelete(NULL);
 }
 
@@ -163,16 +171,33 @@ static bool checkFilePresent(const char* filePath) {
 
 void checkDataFiles() {
   // check if required files have been downloaded
+  // called on every status check; after a failed download retry every 5 min
+  // also used for other external secure web requests to save stack space
+#ifndef IS_ADBLOCKER
+  if (setExtIP) getExtIP();
+#endif
+#ifdef ISCAM
+  if (setGetNocturnal) getNocturnal();
+#endif
+  if (dataFilesChecked && !lastDataFileTry) return;
+  if (lastDataFileTry && millis() - lastDataFileTry < 5 * 60 * 1000) return;
   if (abandonDL) dataFilesChecked = true;
   else {
     bool res = true;
-    if (strlen(GITHUB_PATH)) { 
+    if (GITHUB_PATH[0]) { 
       res = checkFilePresent(COMMON_JS_PATH);
       if (res) res = checkFilePresent(INDEX_PAGE_PATH);
       if (!res) {
-        if (WiFi.status() == WL_NO_SSID_AVAIL || WiFi.status() == WL_DISCONNECTED) LOG_WRN("Need to connect to AP to setup router");
-        else if (WiFi.status() != WL_CONNECTED) snprintf(startupFailure, SF_LEN, STARTUP_FAIL "No internet connection to download files");
-        else if (checkDataHandle == NULL) {
+        if (!netIsConnected()) {
+          if (netMode == 0 && (WiFi.status() == WL_NO_SSID_AVAIL || WiFi.status() == WL_DISCONNECTED)) LOG_WRN("Need to connect to AP to setup router");
+          else snprintf(startupFailure, SF_LEN, STARTUP_FAIL "No internet connection to download files");
+        } else if (useSecure && !timeSynchronized) {
+          // the HTTPS download needs a valid clock to check the certificate;
+          // timeSyncCallback() runs this check again as soon as NTP has synced (seconds)
+          static bool told = false;
+          if (!told) LOG_INF("Web files missing, download starts when the clock is set");
+          told = true;
+        } else if (checkDataHandle == NULL) {
           // separate transient download task due to TLS memory usage 
           LOG_INF("Download web files then restart");
           xTaskCreate(&checkDataFilesTask, "checkDataFilesTask", CHECK_STACK_SIZE, NULL, CHECK_PRI, &checkDataHandle);
@@ -180,7 +205,10 @@ void checkDataFiles() {
         if (startupFailure[0]) LOG_WRN("%s", startupFailure);
       } // else no download needed if GITHUB_PATH not defined
     }
-    if (res) dataFilesChecked = true;
+    if (res) {
+      dataFilesChecked = true;
+      lastDataFileTry = 0; // files present (downloaded or uploaded by hand): stop retrying
+    }
   }
 }
 
@@ -249,7 +277,13 @@ function updateDropdown(){
     else{signalStrength=0;}
     const div=document.createElement('div');
     const encryptionStatus=network.encryption==='Open'?'🔓':'🔒';
-    div.innerHTML=`<span>${network.ssid}</span><div class="network-details"><span class="encryption-icon">${encryptionStatus}</span><span class="signal-icon"style="background-position: -${signalStrength * 16}px 0;"alt="Signal Strength"></span></div>`;div.onclick=()=>{document.getElementById('ST_SSID').value=network.ssid;dropdownContent.style.display='none';};
+    // SSIDs are chosen by neighbours, insert as text only
+    const name=document.createElement('span');name.textContent=network.ssid;
+    const details=document.createElement('div');details.className='network-details';
+    const enc=document.createElement('span');enc.className='encryption-icon';enc.textContent=encryptionStatus;
+    const sig=document.createElement('span');sig.className='signal-icon';sig.style.backgroundPosition=`-${signalStrength*16}px 0`;sig.title='Signal strength';
+    details.append(enc,sig);div.append(name,details);
+    div.onclick=()=>{document.getElementById('ST_SSID').value=network.ssid;dropdownContent.style.display='none';};
     dropdownContent.appendChild(div);
   });
   const scanButton=document.createElement('button');
@@ -273,12 +307,13 @@ function hideDropdown(event){
 
 function Config(){
   if(!window.confirm('This will reboot the device to activate new settings.'))return false;
-  fetch('/control?ST_SSID='+encodeURI(document.getElementById('ST_SSID').value)).then(r=>{
+  // encodeURIComponent so passwords with # + % & survive
+  fetch('/control?ST_SSID='+encodeURIComponent(document.getElementById('ST_SSID').value)).then(r=>{
     console.log(r);
-    return fetch('/control?ST_Pass='+encodeURI(document.getElementById('ST_Pass').value))}).then(r=>{console.log(r);
+    return fetch('/control?ST_Pass='+encodeURIComponent(document.getElementById('ST_Pass').value))}).then(r=>{console.log(r);
     return fetch('/control?save=1')}).then(r=>{console.log(r);
     return fetch('/control?reset=1')}).then(r=>{console.log(r);
-  });
+  }).catch(e=>console.log(e));
   return false;
 }
 
@@ -327,6 +362,7 @@ Update</button></a>
 </html>
 )~";
 
+#ifndef IS_ADBLOCKER
 const char* otaPage_html = R"~(
 <!DOCTYPE html>
 <html>
@@ -373,7 +409,7 @@ const char* otaPage_html = R"~(
           xhr.addEventListener("load", completeHandler, false);
           xhr.addEventListener("error", errorHandler, false);
           xhr.addEventListener("abort", abortHandler, false);
-          xhr.open("POST", webServer +  '/upload');
+          xhr.open("POST", webServer + '/upload');
           xhr.send(file);
         } else alert(response.status + ": " + response.statusText); 
       }
@@ -383,7 +419,7 @@ const char* otaPage_html = R"~(
         let percent = (event.loaded / event.total) * 100;
         $("#progressOta").value = Math.round(percent);
         $("#status").innerHTML = Math.round(percent) + "% transferred";
-        if (event.loaded  == event.total) $("#status").innerHTML = 'Uploaded, wait for completion result';
+        if (event.loaded == event.total) $("#status").innerHTML = 'Uploaded, wait for completion result';
       }
 
       function completeHandler(event) {
@@ -432,3 +468,5 @@ const char* failPageE_html = R"~(
   </body>
 </html>
 )~";
+
+#endif // IS_ADBLOCKER

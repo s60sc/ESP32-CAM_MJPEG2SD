@@ -8,6 +8,9 @@
 // s60sc 2022 - 2025
 
 #include "appGlobals.h"
+
+#ifndef AUXILIARY
+
 #include <lwip/sockets.h>
 #include <errno.h>
 
@@ -28,8 +31,6 @@ uint16_t sustainId = 0;
 uint8_t numStreams = 1;
 uint8_t vidStreams = 1;
 int srtInterval = 1; // subtitle interval in secs
-
-#ifndef AUXILIARY
 
 TaskHandle_t sustainHandle[MAX_STREAMS]; 
 struct httpd_sustain_req_t {
@@ -501,4 +502,4 @@ esp_err_t appSpecificSustainHandler(httpd_req_t* req) {
 // dummies
 esp_err_t appSpecificSustainHandler(httpd_req_t* req) {return ESP_OK;}
 
-#endif
+#endif // AUXILIARY

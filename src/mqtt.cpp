@@ -3,8 +3,6 @@
 
 #include "appGlobals.h"
 
-#ifndef AUXILIARY
-
 #if (INCLUDE_HASIO && !INCLUDE_MQTT)
 #error "Need INCLUDE_MQTT true"
 #endif
@@ -413,4 +411,3 @@ void sendMqttHasState(){
 }
 #endif // INCLUDE_HASIO
 #endif // INCLUDE_MQTT
-#endif // AUXILIARY

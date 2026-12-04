@@ -10,8 +10,8 @@
 #error Must be compiled with arduino-esp32 core v3.1.1 or higher
 #endif
 
-#if __has_include("../devUtilities.cpp")
-////#define DEV_ONLY
+#if (__has_include("../devUtilities.cpp") || __has_include("./devUtilities.cpp"))
+#define DEV_ONLY
 #endif
 #ifdef DEV_ONLY
 // to compile with -Wall -Werror=all -Wextra
@@ -55,6 +55,7 @@
 #include <esp_https_server.h>
 #include "esp_sntp.h"
 #include "driver/uart.h"
+#include <atomic>
 
 // ADC
 #define ADC_ATTEN ADC_11db
@@ -200,6 +201,7 @@ void reloadConfigs();
 float readInternalTemp();
 float readTemperature(bool isCelsius, bool onlyDS18 = false);
 float readVoltage();
+void logReleaseEspLog();
 void remote_log_init();
 void remoteServerClose(Client& client);
 bool remoteServerConnect(Client& client, const char* host, uint16_t port, uint8_t idx);
@@ -218,7 +220,7 @@ void saveRamLog(const char* ramLogName);
 esp_err_t sendChunks(File df, httpd_req_t *req, bool endChunking = true);
 void sendSSE(const char* eventType, const char* eventData);
 void setFolderName(const char* fname, char* fileName, size_t fileNameSize);
-void setLamp(uint8_t lampVal);
+void setLamp(uint8_t lampLevel);
 void setPeripheralResponse(const byte pinNum, const uint32_t responseData);
 void setupADC();
 void showHWM(const char* msg);
@@ -304,11 +306,13 @@ extern char Auth_Pass[];
 extern int responseTimeoutSecs; // how long to wait for remote server in secs
 extern bool allowAP; // set to true to allow AP to startup if cannot reconnect to STA (router)
 extern uint32_t wifiTimeoutSecs; // how often to check wifi status
+extern bool wifiPower;
 extern uint8_t percentLoaded;
 extern int refreshVal;
 extern bool dataFilesChecked;
 extern char ipExtAddr[];
 extern bool doGetExtIP;
+extern bool setExtIP;
 extern bool usePing; // set to false if problems related to this issue occur: https://github.com/s60sc/ESP32-CAM_MJPEG2SD/issues/221
 extern uint16_t sustainId;
 extern bool heartBeatDone;
@@ -371,6 +375,7 @@ extern char* serverCerts[];
 // app status
 extern uint8_t alarmHour;
 extern char* jsonBuff; 
+extern bool dbgVerbose;
 extern bool sdLog;
 extern int logType;
 extern char messageLog[];
@@ -484,7 +489,6 @@ struct logEntry_t {
   char strs[LOG_STR_AREA + 1]; // last byte is always NUL (target of "empty" strings)
 };
 
-extern bool dbgVerbose;
 
 void logCopyStr(logEntry_t* e, logArg_t &a, const char* s);
 logEntry_t* logAcquire(logLevel_t level, const char* timestamp, const char* file, int line, const char* func, const char* fmt);
@@ -549,7 +553,7 @@ static inline void logSubmit(logLevel_t level, const char* timestamp, const char
 #define LOG_CMD(fmt, ...) LOG_SUBMIT(LOG_LEVEL_COMMAND, fmt, ##__VA_ARGS__)
 #define LOG_PRT(buff, bufflen) log_print_buf((const uint8_t*)buff, bufflen)
 
-// function call backtrace for decoding
+// function call backtrace for decoding, frames is number indicating depth limit
 #define LOG_TRC(frames) \
   do { \
   Serial.setDebugOutput(true);  \

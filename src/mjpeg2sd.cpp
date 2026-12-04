@@ -7,6 +7,9 @@
 */
 
 #include "appGlobals.h"
+
+#ifndef AUXILIARY
+
 #include <charconv> // Required for std::from_chars (better atoi)
 #if INCLUDE_AF
 #if __has_include("../libraries/OV5640_Auto_Focus_for_ESP32_Camera/src/ESP32_OV5640_AF.h")
@@ -88,7 +91,6 @@ std::atomic<bool> stopPlayback = false; // controls if playback allowed
 bool timeLapseOn = false;
 int dashCamOn = 0; // whether to use / duration of dashcam style continuous recording
 
-#ifndef AUXILIARY
 framesize_t maxFS = FRAMESIZE_SVGA; // default
 
 struct CapturedFrameRef {

@@ -23,6 +23,8 @@ char AuxIP[MAX_IP_LEN];
 bool useUart = false; 
 int quality; // Variable to hold quality for RTSP frame
 std::atomic<audioAction> THIS_ACTION = PASS_ACTION;
+bool setGetNocturnal = false;
+
 static void stopRC();
 
 /************************ webServer callbacks *************************/
@@ -196,7 +198,7 @@ bool updateAppStatus(const char* variable, const char* value, bool fromUser) {
       fsStartTransfer(value);
       break;
 #endif
-
+#ifndef AUXILIARY
     case murmur3_32("delete"):
       stopPlayback.store(true, std::memory_order_relaxed);
       deleteFolderOrFile(value);
@@ -215,6 +217,7 @@ bool updateAppStatus(const char* variable, const char* value, bool fromUser) {
     case murmur3_32("devHub"):
       devHub = (intVal != 0);
       break;
+#endif
     case murmur3_32("lampPin"):
       lampPin = intVal;
       break;
@@ -377,11 +380,10 @@ bool updateAppStatus(const char* variable, const char* value, bool fromUser) {
     case murmur3_32("teleUse"):
       teleUse = (intVal != 0);
       break;
-#endif
-
     case murmur3_32("teleInterval"):
       srtInterval = intVal;
       break;
+#endif
     case murmur3_32("wakeUse"):
       wakeUse = (intVal != 0);
       break;
@@ -728,7 +730,7 @@ esp_err_t appSpecificWebHandler(httpd_req_t *req, const char* variable, const ch
       httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Failed to capture still");
     }
   } 
-  else if (!strcmp(variable, "formatSD")) {
+  else if (!strcmp(variable, "formatsd")) {
     if (formatSDcard()) doRestart("user requested format of SD card");
   } 
   else return ESP_FAIL;
@@ -852,6 +854,7 @@ void appSpecificWsBinHandler(uint8_t* wsMsg, size_t wsMsgLen) {
 char* buildAppJsonString(bool filter) {
   // build app specific part of json string
   char* p = jsonBuff + 1;
+#ifndef AUXILIARY
   p += sprintf(p, "\"llevel\":%u,", lightLevel);
   p += sprintf(p, "\"night\":%s,", nightTime ? "\"Yes\"" : "\"No\"");
   float aTemp = readTemperature(true);
@@ -882,7 +885,6 @@ char* buildAppJsonString(bool filter) {
 #endif
   p += sprintf(p, "\"sustainId\":\"%u\",", sustainId);
   // Extend info
-#ifndef AUXILIARY
   uint8_t cardType = 99; // not MMC
   if ((fs::SDMMCFS*)&STORAGE == &SD_MMC) cardType = SD_MMC.cardType();
   if (cardType == CARD_NONE) p += sprintf(p, "\"card\":\"%s\",", "NO card");
@@ -899,23 +901,34 @@ char* buildAppJsonString(bool filter) {
     p += sprintf(p, "\"total_bytes\":\"%s\",", fmtSize(STORAGE.totalBytes()));
   }
   p += sprintf(p, "\"free_psram\":\"%s\",", fmtSize(ESP.getFreePsram()));
-#endif
   //p += sprintf(p, "\"vcc\":\"%i V\",", ESP.getVcc() / 1023.0F; );
+#endif // AUXILIARY
   return p;
 }
 
 #if INCLUDE_DRONE
+
+enum DS4button : uint8_t { CMD_NONE = 0,
+  CMD_LEFT, CMD_RIGHT, CMD_UP, CMD_DOWN,  // dpad
+  CMD_SQUARE_X, CMD_CROSS_A, CMD_CIRCLE_B, CMD_TRIANGLE_Y, CMD_SHARE_VIEW, CMD_OPTIONS_MENU, // face
+  CMD_L1_LB, CMD_R1_RB, CMD_L2_LT, CMD_R2_RT,  // triggers
+  CMD_LEFT_STICK, CMD_RIGHT_STICK, CMD_L3, CMD_R3, // thumbsticks
+  CMD_COUNT  // keep last, not sent
+};
+
 void appControllerCommand(const AppControllerPacket &p) {
   // app specific command handler for DS4 inputs
 #ifdef ESPNOW_SENDER
-  sendCommandEspNow(p);
+  espNowCommand(p);
 #else
   // forward DS4 command over uart to drone controller
-  if (useUart) {
+  if (p.button == CMD_R3 && p.state) {} // cam record on / off
+  else if (p.button == CMD_L3 && p.state) {} // cam LED on / off
+  else if (useUart) {
     if (!uartTxPayload((uint8_t*)&p, sizeof(p))) LOG_WRN("Failed to send button %c over UART", p.button);
   }
   showControllerCommand(p);
-#endif
+#endif // ESPNOW_SENDER
 }
 
 #ifdef ESPNOW_RECEIVER
@@ -930,6 +943,7 @@ void espNowLinkRestored() {
 }
 
 #endif // ESPNOW_RECEIVER
+
 #endif // INCLUDE_DRONE
 
 /******************************************************************/
@@ -975,7 +989,7 @@ void auxProcess(const uint8_t* payload, uint8_t length) {
     // DS4 or web drone command from camera device
     AppControllerPacket p;
     memcpy(&p, payload, length);
-    //// process DS4 / web drone command - tbd
+    processControllerCommand(p);
     showControllerCommand(p);
 #endif
   } else {
@@ -1064,7 +1078,10 @@ void getNocturnal() {
         if (httpCode == HTTP_CODE_OK) {
           String payload = http.getString();
           char jsonVal[FILE_NAME_LEN] = "";
-          if (getJsonValue(payload.c_str(), "day_length", jsonVal)) deepSleepTimer = DAY_LENGTH - atoi(jsonVal);
+          if (getJsonValue(payload.c_str(), "day_length", jsonVal)) {
+            deepSleepTimer = DAY_LENGTH - atoi(jsonVal);
+            setGetNocturnal = false;
+          }
           else LOG_WRN("'day_length' field not present");
         } else LOG_WRN("Noctural duration request failed, error: %s", http.errorToString(httpCode).c_str());
         http.end();
@@ -1084,7 +1101,7 @@ void doAppPing(bool timeSynced) {
   if (checkAlarm()) {
     remoteServerReset();
 #ifndef AUXILIARY
-    getExtIP();
+    setExtIP = true; // if case Ext IP changed
 #endif
 #if INCLUDE_SMTP
     if (smtpUse) {
@@ -1101,14 +1118,14 @@ void doAppPing(bool timeSynced) {
 #if INCLUDE_PERIPH
   static bool atNight = false;
 #endif
-  if (wakeUse && wakePin < 0 && deepSleepTimer == 0 && timeSynced) getNocturnal();
+#ifndef AUXILIARY
+  if (wakeUse && wakePin < 0 && deepSleepTimer == 0 && timeSynced) setGetNocturnal = true;
   if (isNight(nightSwitch)) {
     if (wakeUse) {
-#ifndef AUXILIARY
       digitalWrite(PWDN_GPIO_NUM, 1); // power down camera
-#endif
       goToSleep(true);
     }
+
 #if INCLUDE_PERIPH
     if (relayPin && relayMode && !atNight) {
       // turn on relay at night
@@ -1121,46 +1138,45 @@ void doAppPing(bool timeSynced) {
     atNight = false; 
 #endif
   }
+#endif // AUXILIARY
 }
 
 bool appSetup() {
 #ifndef AUXILIARY
   LOG_INF("Selected board %s", CAM_BOARD);
-  if (saveFailure[0] != '\0') {
-    // Format the failure message safely with bounds checking.
+  if (saveFailure[0]) {
     snprintf(startupFailure, SF_LEN, STARTUP_FAIL "%s", saveFailure);
-    // Clear the original saveFailure buffer to prevent reuse.
-    saveFailure[0] = '\0';
-    return false;
-  } 
-  
-  if (!prepCam()) {
+    saveFailure[0] = 0;
     return false;
   }
-  
+  if (!prepCam()) return false;
   startSustainTasks(); 
-  
-  if (!prepRecording()) {
-    // Note: startSustainTasks() was already called. 
-    // The caller must handle cleanup if this initialization fails.
-    return false;
+  if (!prepRecording()) return false;
+#ifdef ESPNOW_RECEIVER
+  if (espNowPrep()) {
+    // wait until connection has started or a failure occurs
+    LOG_INF("Wait for ESP-NOW connection");
+////    setLamp(DevStatus::DISCONNECTED); // tbd
+    espNowConnect();
   }
-#else
-  LOG_INF("AUXILIARY mode without camera");
 #endif
-
+#else // AUXILIARY
+ #if INCLUDE_DRONE
+  LOG_INF("Drone flight controller");
+  setDronePinout();
+ #else
+  LOG_INF("AUXILIARY mode without camera");
+ #endif
+#endif // AUXILIARY
 #if INCLUDE_SMTP
   prepSMTP(); 
 #endif
-
 #if INCLUDE_FTP_HFS
   prepUpload();
 #endif
-
 #if INCLUDE_UART
   prepUart();
 #endif
-
 #if INCLUDE_PERIPH
   prepPeripherals();
  #if INCLUDE_MCPWM 
@@ -1168,42 +1184,32 @@ bool appSetup() {
  #endif
   stopRC();
 #endif
-
 #if INCLUDE_AUDIO
   prepAudio(); 
 #endif
-
 #if INCLUDE_TGRAM
   prepTelegram();
 #endif
-
 #if INCLUDE_I2C
   prepI2C();
  #if INCLUDE_TELEM
   prepTelemetry();
  #endif
 #endif
-
 #if INCLUDE_GPS
   prepGPS();
 #endif
-
+#if INCLUDE_RTSP
+  prepRTSP();
+#endif
 #if INCLUDE_DRONE
  #ifndef ESPNOW_RECEIVER
   prepUSB();
  #endif
-#endif
-
-#ifndef AUXILIARY
- #if INCLUDE_RTSP
-  prepRTSP();
- #endif
-#else
- #if INCLUDE_DRONE
-  ////  prepDrone();
+ #ifdef AUXILIARY
+  prepDrone();
  #endif
 #endif
-
   return true;
 }
 
@@ -1367,6 +1373,7 @@ AP_gw~~0~T~AP gateway
 allowAP~1~0~C~Allow simultaneous AP 
 doGetExtIP~1~0~C~Enable get external IP
 wifiTimeoutSecs~30~0~N~WiFi connect timeout (secs)
+wifiPower~0~0~C~Wifi Power 15dBm <> 19.5dBm
 logType~0~99~N~Output log selection
 ntpServer~pool.ntp.org~0~T~NTP Server address
 alarmHour~1~2~N~Hour of day for daily actions
@@ -1518,3 +1525,4 @@ ethMosi~-1~9~N~Ethernet SPI MOSI pin
 gnssRxdPin~-1~3~N~UART RX - GNSS
 gnssTxdPin~-1~3~N~UART TX - GNSS
 )~";
+

@@ -12,6 +12,7 @@
 
 #include "appGlobals.h"
 #include "esp_memory_utils.h"
+#include <freertos/timers.h>
 
 // configuration
 #define MAX_OUT_BODY 128
@@ -41,7 +42,9 @@ static char brownoutStatus;
 RTC_NOINIT_ATTR char messageLog[RAM_LOG_LEN];
 RTC_NOINIT_ATTR uint16_t mlogEnd;
 static RTC_NOINIT_ATTR uint32_t crashLoop;
-static RTC_NOINIT_ATTR uint32_t backtrace[60]; // array of backtrace addresses 
+static RTC_NOINIT_ATTR uint32_t crashCount; // local change: consecutive unstable boots
+bool safeMode = false; // local change: web server only (app not started) after repeated crashes
+static RTC_NOINIT_ATTR uint32_t backtrace[60]; // array of backtrace addresses
 static RTC_NOINIT_ATTR size_t btLen; // number of backtrace entries
 static RTC_NOINIT_ATTR char btReason[64]; // reason for panic
 static RTC_NOINIT_ATTR char btTask[20]; // task name
@@ -76,6 +79,14 @@ static_assert(sizeof(k_style) / sizeof(k_style[0]) == LOG_LEVEL_VERBOSE + 1, "st
 
 void resetCrashLoop() {
   crashLoop = 0;
+  crashCount = 0;
+}
+
+static void bootTimerCb(TimerHandle_t t) {
+  // a boot that survived 2 min is stable; safe mode retries a normal start after 10 min
+  resetCrashLoop();
+  if (safeMode) esp_restart(); // timer task: no logging / delays here
+  xTimerDelete(t, 0);
 }
 
 void logLine() {
@@ -283,6 +294,8 @@ static esp_reset_reason_t printResetReason() {
     case ESP_RST_DEEPSLEEP: LOG_INF("Reset after exiting deep sleep mode"); break;
     case ESP_RST_BROWNOUT: LOG_INF("Software reset due to brownout"); break;
     case ESP_RST_SDIO: LOG_INF("Reset over SDIO"); break;
+    case ESP_RST_USB: LOG_INF("Reset by USB peripheral"); break;
+    case ESP_RST_JTAG: LOG_INF("Reset by JTAG"); break;
     default: LOG_WRN("Unhandled reset reason"); break;
   }
   showBacktrace();
@@ -301,6 +314,8 @@ static void boardInfo() {
 
 #if defined(CONFIG_SPIRAM_MODE_OCT)
   const char* psramMode = "OPI";
+#elif defined(CONFIG_SPIRAM_MODE_HEX)
+  const char* psramMode = "HEX";
 #else 
   const char* psramMode = "QSPI";
 #endif
@@ -515,13 +530,12 @@ static size_t renderLine(char* out, size_t cap, uint8_t level, const char* times
   int n = 0;
   if (st.useFunc) n = snprintf(out, cap, "%s[%s %s%s] %s%s", color, timestamp, st.identifier, func, body, reset);
   else n = snprintf(out, cap, "%s[%s %s@ %s:%u] %s%s", color, timestamp, st.identifier, pathToFileName(file), line, body, reset);
+  // clamp before appending (snprintf returns the untruncated length), and keep the line NUL terminated - sendSSE() uses strlen
+  if (n < 0) n = 0;
+  if ((size_t)n > cap - 3) n = (int)cap - 3;
   if (level < LOG_LEVEL_INFO) out[n++] = '~';
   out[n++] = '\n';
-  if (n < 0) n = 0;
-  if ((size_t)n >= cap) {  // overlong msg, keep the line terminated
-    n = (int)cap - 1;
-    out[n - 1] = '\n';
-  }
+  out[n] = 0;
   return (size_t)n;
 }
 
@@ -564,9 +578,10 @@ static void logTask(void *pvParameters) {
     if (xQueueReceive(s_filled_q, &e, portMAX_DELAY) != pdTRUE || e == NULL) continue;
     msgLen = renderBody(e, msgBody, sizeof msgBody);
     if (e->raw) {   
-       // no additional decoration required
+      // no additional decoration required
       if (msgLen >= sizeof msgBody) msgLen = sizeof msgBody - 1;
       memcpy(msgFull, msgBody, msgLen);
+      msgFull[msgLen] = 0; // sendSSE() uses strlen
     } else {
       // apply required decoration
       msgLen = renderLine(msgFull, sizeof msgFull, e->level, e->timestamp, e->file, e->line, e->func, msgBody);
@@ -580,7 +595,7 @@ static void logTask(void *pvParameters) {
       msgFull[MAX_OUT_FULL - 1] = 0; 
       // output message to various recipients
       if (msgLen > 1) { // skips progress markers
-        sendSSE("log", msgFull); // output  log mesdage to browser 
+        sendSSE("log", msgFull); // output log message to browser 
         if (msgFull[msgLen - 2] == '~') msgFull[msgLen - 2] = ' '; // remove '~' if present
       }
       if (monitorOpen && msgLen) {
@@ -752,15 +767,26 @@ static void logCaptureEspLog() {
 
 void logReleaseEspLog() {
   if (s_prev_vprintf == NULL) return;
-
   esp_log_set_vprintf(s_prev_vprintf);
   s_prev_vprintf = NULL;
 }
 
 bool logSetup() {
   // prep logging environment
-  if (crashLoop == MAGIC_NUM) snprintf(startupFailure, SF_LEN, STARTUP_FAIL "Crash loop detected, check log %s", (brownoutStatus == 'B' || brownoutStatus == 'R') ? "(brownout)" : " ");
+  // a USB/JTAG, reset-pin or power-on reset is not a crash, even within the first ping interval
+  esp_reset_reason_t rr = esp_reset_reason();
+  if (rr == ESP_RST_POWERON || rr == ESP_RST_EXT || rr == ESP_RST_USB || rr == ESP_RST_JTAG) crashLoop = 0;
+  // a single crash before the boot became stable is retried normally (the app keeps
+  // running); only the 3rd unstable boot in a row enters safe mode (web server only, app not started),
+  // which retries a normal start after 10 minutes
+  crashCount = (crashLoop == MAGIC_NUM) ? (crashCount < 100 ? crashCount + 1 : crashCount) : 0;
+  if (crashCount >= 3) {
+    safeMode = true;
+    snprintf(startupFailure, SF_LEN, STARTUP_FAIL "Crash loop detected, check log %s", (brownoutStatus == 'B' || brownoutStatus == 'R') ? "(brownout)" : " ");
+  }
   crashLoop = MAGIC_NUM;
+  TimerHandle_t bootTimer = xTimerCreate("bootTimer", pdMS_TO_TICKS(safeMode ? 10 * 60 * 1000 + 1000 : 2 * 60 * 1000), pdFALSE, NULL, bootTimerCb);
+  if (bootTimer) xTimerStart(bootTimer, 0);
   if (logHandle == NULL) {
     set_arduino_panic_handler(appPanicHandler, NULL);
     Serial.begin(115200);
@@ -1085,6 +1111,16 @@ void showSys() {
   boardInfo();
   logLine();
   LOG_RAW("%s v%s, arduino-esp32 v%s\n", APP_NAME, APP_VER, ESP_ARDUINO_VERSION_STR);
+#ifdef IS_ADBLOCKER
+  // show uptime and clock state
+  char upTime[20];
+  formatElapsedTime(upTime, millis());
+  time_t nowEpoch = getEpoch();
+  char clockStr[20];
+  strftime(clockStr, sizeof(clockStr), "%Y-%m-%d %H:%M:%S", localtime(&nowEpoch));
+  LOG_RAW("Uptime %s (d-hh:mm:ss), clock %s %s (%s)\n", upTime, clockStr, timezone, timeSynchronized ? "NTP synced" : "not NTP synced");
+  dnsStats(); // DNS counters
+#endif
   logLine();
   printPartitionTable();
   logLine();

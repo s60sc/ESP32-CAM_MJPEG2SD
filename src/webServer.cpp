@@ -7,15 +7,19 @@
 #define MAX_HANDLERS 12
 
 char inFileName[IN_FILE_NAME_LEN];
-static char variable[FILE_NAME_LEN]; 
-static char value[IN_FILE_NAME_LEN]; 
+// room for key + a percent-encoded value (each ':' '/' becomes 3 chars); 96 bytes
+// rejected values such as long URLs with "400 Invalid query string"
+#define QUERY_LEN (FILE_NAME_LEN + 3 * IN_FILE_NAME_LEN)
+static char variable[QUERY_LEN];
+static char value[IN_FILE_NAME_LEN];
 static char retainAction[2];
 int refreshVal = 5000; // msecs
 
 static httpd_handle_t httpServer = NULL; // web server port
 static int fdWs = -1; // websocket sockfd
-static httpd_handle_t sseSocketHD; // SSE support
-static int sseSocketFD;
+static httpd_handle_t sseSocketHD = NULL; // SSE support
+static int sseSocketFD = -1;
+static SemaphoreHandle_t sseMutex = NULL;
 bool useHttps = false;
 bool useSecure = false;
 bool heartBeatDone = false;
@@ -44,6 +48,27 @@ esp_err_t sendChunks(File df, httpd_req_t *req, bool endChunking) {
   return res;
 }
 
+static void sendEscaped(httpd_req_t* req, const char* s) {
+  // HTML-escape text into a chunked response
+  char buf[64];
+  size_t n = 0;
+  for (; *s; s++) {
+    const char* rep = NULL;
+    switch (*s) {
+      case '<': rep = "&lt;"; break;
+      case '>': rep = "&gt;"; break;
+      case '&': rep = "&amp;"; break;
+      case '"': rep = "&quot;"; break;
+      case '\'': rep = "&#39;"; break;
+    }
+    size_t rl = rep ? strlen(rep) : 1;
+    if (n + rl >= sizeof(buf)) { httpd_resp_send_chunk(req, buf, n); n = 0; }
+    if (rep) { memcpy(buf + n, rep, rl); n += rl; }
+    else buf[n++] = *s;
+  }
+  if (n) httpd_resp_send_chunk(req, buf, n);
+}
+
 esp_err_t fileHandler(httpd_req_t* req, bool download) {
   // send file contents to browser
   httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
@@ -62,18 +87,19 @@ esp_err_t fileHandler(httpd_req_t* req, bool download) {
   }
   
   // Check if browser already has this version of the file
-  char inVer[10];
-  if (httpd_req_get_hdr_value_str(req, "If-None-Match", inVer, sizeof(inVer)) == ESP_OK) {
-    if (atoi(inVer) == CFG_VER) {
-      // already has version cached, no need to resend
-      httpd_resp_set_status(req, "304 Not Modified");
-      return httpd_resp_send(req, NULL, 0); 
-    }
+  static char etag[32]; // httpd keeps a pointer to header values until the response is sent
+  snprintf(etag, sizeof(etag), "\"%x-%lx\"", (unsigned)df.size(), (unsigned long)df.getLastWrite());
+  char inVer[32];
+  if (httpd_req_get_hdr_value_str(req, "If-None-Match", inVer, sizeof(inVer)) == ESP_OK && !strcmp(inVer, etag)) {
+    // already has version cached, no need to resend
+    df.close();
+    httpd_resp_set_status(req, "304 Not Modified");
+    return httpd_resp_send(req, NULL, 0);
   }
   // this version not cached, so send it
   httpd_resp_set_hdr(req, "Cache-Control", "no-cache");
-  itoa(CFG_VER, inVer, 10);
-  httpd_resp_set_hdr(req, "ETag", inVer);
+  httpd_resp_set_hdr(req, "ETag", etag);
+  httpd_resp_set_hdr(req, "X-Content-Type-Options", "nosniff");
   return (download) ? downloadFile(df, req) : sendChunks(df, req);
 }
 
@@ -118,6 +144,9 @@ void updateAuthCache() {
 }
 
 bool checkAuth(httpd_req_t* req) {
+#if USE_EMBEDDED
+  if (!appSpecificRequestCheck(req)) return false; // CSRF / DNS rebinding guard
+#endif
   // check if authentication is required
   if (Auth_Name[0] && Auth_Pass[0]) {
     // Lazy initialization of the cached credentials if not already valid
@@ -175,18 +204,20 @@ static esp_err_t indexHandler(httpd_req_t* req) {
   if (startupFailure[0]) {
     httpd_resp_set_type(req, "text/html");
     httpd_resp_sendstr_chunk(req, failPageS_html);
-    httpd_resp_sendstr_chunk(req, startupFailure);
+    sendEscaped(req, startupFailure); // contains user supplied URLs
     httpd_resp_sendstr_chunk(req, failPageE_html);
     httpd_resp_sendstr_chunk(req, NULL);
     return ESP_OK;
-  } 
+  }
   // Show wifi wizard if not setup, using access point mode
-  if (!STORAGE.exists(INDEX_PAGE_PATH) && WiFi.status() != WL_CONNECTED) {
+  if (!STORAGE.exists(INDEX_PAGE_PATH) && !netIsConnected()) {
     // Open a basic wifi setup page
     httpd_resp_set_type(req, "text/html");
     return httpd_resp_sendstr(req, setupPage_html);
   } else if (!checkAuth(req)) return ESP_OK; // check if authentication required & passed
-
+#if USE_EMBEDDED
+  if (appSpecificPageHandler(req, INDEX_PAGE_PATH) == ESP_OK) return ESP_OK; // built-in page
+#endif
   return fileHandler(req);
 }
 
@@ -206,21 +237,27 @@ esp_err_t extractHeaderVal(httpd_req_t *req, const char* variable, char* value, 
 esp_err_t extractQueryKeyVal(httpd_req_t *req, char* variable, char* value, size_t valueSize) {
   // get variable and value pair from URL query
   size_t queryLen = httpd_req_get_url_query_len(req) + 1;
-  if (queryLen > FILE_NAME_LEN) {
+  if (queryLen > QUERY_LEN) {
     LOG_ERR("Query string too long");
     httpd_resp_set_status(req, "400 Invalid query string");
     httpd_resp_sendstr(req, NULL);
     return ESP_FAIL;
   }
   httpd_req_get_url_query_str(req, variable, queryLen);
-  // extract key 
+  // extract key
   char* endPtr = strchr(variable, '=');
   if (endPtr != NULL) {
     *endPtr = 0; // split variable into 2 strings, first is key name
-    strncpy(value, endPtr + 1, valueSize - 1); // value is now second part of string, avoiding redundant strlen
-    value[valueSize - 1] = 0; // ensure null termination
+    urlDecode(endPtr + 1); // decode before copying, the encoded form is up to 3x longer
+    if (strlen(endPtr + 1) >= valueSize) {
+      LOG_WRN("Value for %s too long", variable);
+      httpd_resp_set_status(req, "400 Value too long");
+      httpd_resp_sendstr(req, NULL);
+      return ESP_FAIL;
+    }
+    strlcpy(value, endPtr + 1, valueSize);
     urlDecode(variable);
-    urlDecode(value);
+    if (strlen(variable) >= FILE_NAME_LEN) variable[FILE_NAME_LEN - 1] = 0; // keys go to FILE_NAME_LEN buffers
     if (isPathTraversal(variable) || isPathTraversal(value)) {
       LOG_WRN("Path traversal attempt detected in query string");
       httpd_resp_set_status(req, "400 Bad Request");
@@ -273,7 +310,7 @@ static esp_err_t webHandler(httpd_req_t* req) {
     
     // Return required web page or component to browser using filename from query string
     size_t queryLen = httpd_req_get_url_query_len(req) + 1;
-    if (queryLen > FILE_NAME_LEN) {
+    if (queryLen > FILE_NAME_LEN) { // file names: keep the original limit
         LOG_ERR("Query string too long");
         httpd_resp_set_status(req, "400 Invalid query string");
         httpd_resp_sendstr(req, NULL);
@@ -289,9 +326,16 @@ static esp_err_t webHandler(httpd_req_t* req) {
     char* ampersand = strchr(variable, '&');
     if (ampersand != NULL) *ampersand = '\0';
 
-    // Special case for built-in OTA page, if index html is defective
+#if USE_EMBEDDED
     if (!strcmp(variable, "OTA.htm")) {
-        httpd_resp_set_type(req, "text/html"); 
+      httpd_resp_send_404(req); // use OTA in webPages.h
+      return ESP_OK;
+    } else if (appSpecificPageHandler(req, variable) == ESP_OK) return ESP_OK; // return webPages.h
+#endif
+
+    // Special case for hardcoded OTA page, if index html is defective
+    if (!strcmp(variable, "OTA.htm")) {
+        httpd_resp_set_type(req, "text/html");
         return httpd_resp_sendstr(req, otaPage_html);
     }
 
@@ -322,6 +366,9 @@ static esp_err_t controlHandler(httpd_req_t *req) {
   httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
   if (!checkAuth(req)) return ESP_OK;
   if (extractQueryKeyVal(req, variable, value, sizeof(value)) != ESP_OK) return ESP_FAIL;
+  // replies are plain text (default text/html would render reflected user input)
+  httpd_resp_set_type(req, "text/plain");
+  httpd_resp_set_hdr(req, "X-Content-Type-Options", "nosniff");
   if (!strcmp(variable, "displayLog")) {
     displayLog(req);
     return ESP_OK;
@@ -354,58 +401,101 @@ static esp_err_t statusHandler(httpd_req_t *req) {
   uint8_t filter = (uint8_t)httpd_req_get_url_query_len(req); // filter number is length of query string
   buildJsonString(filter);
   httpd_resp_set_type(req, "application/json");
+  httpd_resp_set_hdr(req, "X-Content-Type-Options", "nosniff");
+  httpd_resp_set_hdr(req, "Cache-Control", "no-store");
   httpd_resp_sendstr(req, jsonBuff);
   return ESP_OK;
+}
+
+// bounded parser for flat {"key":"value",...} objects
+static const char* jsonToken(const char* p, const char* end, char* out, size_t cap) {
+  size_t n = 0;
+  while (p < end && isspace((unsigned char)*p)) p++;
+  if (p >= end) return NULL;
+  if (*p == '"') {
+    for (p++; p < end && *p != '"'; ) {
+      char c = *p++;
+      if (c == '\\' && p < end) {
+        c = *p++;
+        if (c == 'n') c = '\n';
+        else if (c == 't') c = '\t';
+        else if (c == 'u') {
+          unsigned v = 0;
+          for (int i = 0; i < 4 && p < end; i++, p++) v = v * 16 + (isdigit((unsigned char)*p) ? *p - '0' : (tolower((unsigned char)*p) - 'a' + 10) & 0xF);
+          c = v < 0x80 ? (char)v : '?';
+        }
+      }
+      if (n + 1 < cap) out[n++] = c;
+    }
+    if (p >= end) return NULL;
+    p++; // closing quote
+  } else {
+    for (; p < end && *p != ',' && *p != '}' && *p != ':'; p++)
+      if (n + 1 < cap && !isspace((unsigned char)*p)) out[n++] = *p;
+  }
+  out[n] = 0;
+  return p;
 }
 
 bool parseJson(int rxSize) {
   // process json in jsonBuff to extract properly formatted flat key:value pairs
   bool retAction = false;
-  if (rxSize > JSON_BUFF_LEN) LOG_WRN("Received json too long %d", rxSize);
-  else {
-    jsonBuff[rxSize - 1] = ','; // replace final '}' 
-    jsonBuff[rxSize] = 0; // terminator
-    char* ptr = jsonBuff + 1; // skip over initial '{'
-    size_t itemLen = 0; 
-    do {
-      // get and process each key:value in turn
-      char* endItem = strchr(ptr += itemLen, ':');
-      itemLen = endItem - ptr;
-      memcpy(variable, ptr, itemLen);
-      variable[itemLen] = 0;
-      removeChar(variable, '"');
-      ptr++;
-      endItem = strchr(ptr += itemLen, ',');
-      itemLen = endItem - ptr;
-      memcpy(value, ptr, itemLen);
-      value[itemLen] = 0;
-      removeChar(value, '"');
-      ptr++;
-      if (!strcmp(variable, "action")) {
-        strcpy(retainAction, value);
-        retAction = true;
-      } else updateStatus(variable, value);
-    } while (ptr + itemLen - jsonBuff < rxSize);
+  if (rxSize < 2 || rxSize >= JSON_BUFF_LEN) {
+    LOG_WRN("Received json size invalid %d", rxSize);
+    return false;
+  }
+  jsonBuff[rxSize] = 0; // terminator
+  const char* p = jsonBuff;
+  const char* end = jsonBuff + rxSize;
+  while (p < end && *p != '{') p++;
+  if (p++ >= end) return false;
+  while (p && p < end) {
+    while (p < end && (isspace((unsigned char)*p) || *p == ',')) p++;
+    if (p >= end || *p == '}') break;
+    p = jsonToken(p, end, variable, FILE_NAME_LEN);
+    while (p && p < end && isspace((unsigned char)*p)) p++;
+    if (!p || p >= end || *p != ':') break;
+    p = jsonToken(p + 1, end, value, sizeof(value));
+    if (!p) break;
+    if (!strcmp(variable, "action")) {
+      strlcpy(retainAction, value, sizeof(retainAction));
+      retAction = true;
+    } else updateStatus(variable, value);
   }
   return retAction;
 }
 
 static esp_err_t sseHandler(httpd_req_t *req) {
   if (!checkAuth(req)) return ESP_OK;
+  if (sseMutex == NULL) sseMutex = xSemaphoreCreateMutex();
   // enable Server Sent Events
   const char sseHeader[] = "HTTP/1.1 200 OK\r\n"
                           "Cache-Control: no-store\r\n"
                           "Connection: keep-alive\r\n"
                           "Access-Control-Allow-Origin: *\r\n"
-                          "Content-Type: text/event-stream\r\n\r\n";
-  sseSocketHD = req->handle;
-  sseSocketFD = httpd_req_to_sockfd(req);
-  httpd_socket_send(sseSocketHD, sseSocketFD, sseHeader, strlen(sseHeader), 0); 
+                          "Content-Type: text/event-stream\r\n\r\n"
+                          "retry: 5000\r\n\r\n";
+  if (sseMutex && xSemaphoreTake(sseMutex, pdMS_TO_TICKS(200)) == pdTRUE) {
+    sseSocketHD = req->handle;
+    sseSocketFD = httpd_req_to_sockfd(req);
+    int res = httpd_socket_send(sseSocketHD, sseSocketFD, sseHeader, strlen(sseHeader), 0);
+    if (res < 0) {
+      sseSocketFD = -1;
+      sseSocketHD = NULL;
+    }
+    xSemaphoreGive(sseMutex);
+  }
   return ESP_OK;
 }
 
 static void onClose(httpd_handle_t hd, int fd) {
-  if (fd == sseSocketFD) {
+  if (sseMutex && xSemaphoreTake(sseMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+    if (fd == sseSocketFD) {
+      sseSocketFD = -1;
+      sseSocketHD = NULL;
+    }
+    xSemaphoreGive(sseMutex);
+  } else if (fd == sseSocketFD) {
     sseSocketFD = -1;
     sseSocketHD = NULL;
   }
@@ -414,36 +504,55 @@ static void onClose(httpd_handle_t hd, int fd) {
 
 #define SSESEP "\r\n\r\n" // SSE event separator
 void sendSSE(const char* eventType, const char* eventData) {
-  // send event data to browser
-  if (sseSocketFD > 0) {
-    char eventMsg[30];
+  // send event data to browser (serialized across FreeRTOS tasks)
+  if (sseSocketFD <= 0 || sseSocketHD == NULL || sseMutex == NULL) return;
+  if (xSemaphoreTake(sseMutex, pdMS_TO_TICKS(100)) != pdTRUE) return;
+  if (sseSocketFD > 0 && sseSocketHD != NULL) {
+    char eventMsg[32];
     int msgLen = snprintf(eventMsg, sizeof(eventMsg), "event: %s\ndata: ", eventType);
-    if (msgLen >= sizeof(eventMsg)) msgLen = sizeof(eventMsg) - 1;
+    if (msgLen >= (int)sizeof(eventMsg)) msgLen = sizeof(eventMsg) - 1;
     int res = httpd_socket_send(sseSocketHD, sseSocketFD, eventMsg, msgLen, 0);
-    res = httpd_socket_send(sseSocketHD, sseSocketFD, eventData, strlen(eventData), 0);
-    res = httpd_socket_send(sseSocketHD, sseSocketFD, SSESEP, (sizeof(SSESEP) - 1), 0);
+    if (res >= 0) res = httpd_socket_send(sseSocketHD, sseSocketFD, eventData, strlen(eventData), 0);
+    if (res >= 0) res = httpd_socket_send(sseSocketHD, sseSocketFD, SSESEP, (sizeof(SSESEP) - 1), 0);
     if (res == HTTPD_SOCK_ERR_TIMEOUT) esp_rom_printf("SENDSSE: Timeout/interrupted while using socket\n");
-    if (res == HTTPD_SOCK_ERR_FAIL) esp_rom_printf("SENDSSE: Unrecoverable error while using socket\n");
-    if (res == HTTPD_SOCK_ERR_INVALID) esp_rom_printf("SENDSSE: Invalid arguments %s, %s\n", eventType, eventData);
+    else if (res == HTTPD_SOCK_ERR_FAIL) {
+      esp_rom_printf("SENDSSE: Unrecoverable error while using socket\n");
+      sseSocketFD = -1;
+      sseSocketHD = NULL;
+    }
+    else if (res == HTTPD_SOCK_ERR_INVALID) {
+      esp_rom_printf("SENDSSE: Invalid arguments %s, %s\n", eventType, eventData);
+      sseSocketFD = -1;
+      sseSocketHD = NULL;
+    }
   }
+  xSemaphoreGive(sseMutex);
 }
 
 static esp_err_t updateHandler(httpd_req_t *req) {
   if (!checkAuth(req)) return ESP_OK;
   // bulk update of config, extract key pairs from received json string
-  size_t rxSize = min(req->content_len, (size_t)JSON_BUFF_LEN);
-  int ret = 0;
-  // obtain json payload
-  do {
-    ret = httpd_req_recv(req, jsonBuff, rxSize);
-    if (ret < 0) {
-      if (ret == HTTPD_SOCK_ERR_TIMEOUT) continue;
-      else LOG_WRN("Update request failed with status %i", ret);
+  // receive the whole body at increasing offsets (was overwritten per chunk)
+  size_t total = req->content_len;
+  if (!total || total >= JSON_BUFF_LEN) {
+    httpd_resp_set_status(req, "413 Payload Too Large");
+    httpd_resp_sendstr(req, NULL);
+    return ESP_OK;
+  }
+  size_t got = 0;
+  int timeouts = 0;
+  while (got < total) {
+    int ret = httpd_req_recv(req, jsonBuff + got, total - got);
+    if (ret == HTTPD_SOCK_ERR_TIMEOUT && ++timeouts < 5) continue;
+    if (ret <= 0) {
+      LOG_WRN("Update request failed with status %i", ret);
+      break;
     }
-  } while (ret > 0);
-  httpd_resp_sendstr(req, NULL); 
-  if (ret >= 0 && parseJson(rxSize)) appSpecificWebHandler(req, "action", retainAction); 
-  return ret < 0 ? ESP_FAIL : ESP_OK;
+    got += ret;
+  }
+  httpd_resp_sendstr(req, NULL);
+  if (got == total && parseJson((int)got)) appSpecificWebHandler(req, "action", retainAction);
+  return got == total ? ESP_OK : ESP_FAIL;
 }
 
 void progress(size_t prg, size_t sz) {
@@ -474,6 +583,7 @@ esp_err_t uploadHandler(httpd_req_t *req) {
     // a spiffs binary must have 'spiffs' in the filename
     int cmd = (strstr(inFileName, "spiffs") != NULL) ? U_SPIFFS : U_FLASH;
     if (cmd == U_SPIFFS) STORAGE.end(); // close relevant file system
+    bool otaOk = false;
     if (Update.begin(UPDATE_SIZE_UNKNOWN, cmd)) {
       do {
         bytesRead = httpd_req_recv(req, jsonBuff, rxSize);
@@ -490,13 +600,15 @@ esp_err_t uploadHandler(httpd_req_t *req) {
         Update.onProgress(progress);
         fileSize -= bytesRead;
       } while (bytesRead > 0);
-      if (!fileSize) Update.end(true); // true to set the size to the current progress
+      if (!fileSize) otaOk = Update.end(true); // true to set the size to the current progress
     }
-    if (Update.hasError()) LOG_WRN("OTA failed with error: %s", Update.errorString());
-    else LOG_INF("OTA update complete for %s", cmd == U_FLASH ? "Sketch" : "SPIFFS");
+    if (!otaOk) {
+      if (!Update.hasError()) Update.abort();
+      LOG_WRN("OTA failed: %s", Update.hasError() ? Update.errorString() : "upload incomplete");
+    } else LOG_INF("OTA update complete for %s", cmd == U_FLASH ? "Sketch" : "SPIFFS");
     httpd_resp_set_hdr(req, "Connection", "close");
     httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
-    httpd_resp_sendstr(req, Update.hasError() ? "OTA update failed, restarting ..." : "OTA update complete, restarting ...");   
+    httpd_resp_sendstr(req, otaOk ? "OTA update complete, restarting ..." : "OTA update failed, restarting ...");   
     doRestart("Restart after OTA");
 
   } else {
@@ -531,16 +643,23 @@ esp_err_t uploadHandler(httpd_req_t *req) {
 static esp_err_t setupHandler(httpd_req_t *req) {
   if (!checkAuth(req)) return ESP_OK;
   // Scan for WiFi networks
+  // bounded, SSIDs escaped, at most 20 networks, valid JSON also with none found
   int w = (netMode == 0) ? WiFi.scanNetworks() : 0;
   // Start building the JSON string
   char* p = jsonBuff;
-  p += sprintf(p, "{\"networks\":[");
-  // Populate the JSON string with scan results
-  for (int i = 0; i < w; ++i) {
-    p += sprintf(p, "{\"ssid\":\"%s\",\"encryption\":\"%s\",\"strength\":\"%ld\"},", WiFi.SSID(i).c_str(), getEncType(i), WiFi.RSSI(i));
+  char* end = jsonBuff + JSON_BUFF_LEN - 4;
+  p += snprintf(p, end - p, "{\"networks\":[");
+  for (int i = 0; i < w && i < 20 && p < end - 160; ++i) {
+    p += snprintf(p, end - p, "%s{\"ssid\":\"", i ? "," : "");
+    String ssid = WiFi.SSID(i); // keep the String alive while reading its buffer
+    for (const char* c = ssid.c_str(); *c && p < end - 100; c++) {
+      if (*c == '"' || *c == '\\') *p++ = '\\';
+      *p++ = ((unsigned char)*c < 0x20) ? '?' : *c;
+    }
+    p += snprintf(p, end - p, "\",\"encryption\":\"%s\",\"strength\":\"%ld\"}", getEncType(i), (long)WiFi.RSSI(i));
   }
-  // remove final comma and close the JSON array
-  if (w > 0) p += sprintf(p-1, "]}");
+  snprintf(p, jsonBuff + JSON_BUFF_LEN - p, "]}");
+  if (w > 0) WiFi.scanDelete();
   // Set the response type to JSON and send JSON
   httpd_resp_set_type(req, "application/json");
   httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
@@ -572,6 +691,7 @@ bool wsAsyncSendText(const char* wsData) {
   if (checkWsSocketStatus()) {
     // send if connection active
     httpd_ws_frame_t wsPkt;
+    memset(&wsPkt, 0, sizeof(httpd_ws_frame_t));
     wsPkt.payload = (uint8_t*)wsData;
     wsPkt.len = strlen(wsData);
     wsPkt.type = HTTPD_WS_TYPE_TEXT;
@@ -709,7 +829,7 @@ bool startWebServer() {
   if (useHttps) {
     // HTTPS server
     httpd_ssl_config_t config = HTTPD_SSL_CONFIG_DEFAULT();
-#if CONFIG_IDF_TARGET_ESP32S3
+#if CONFIG_IDF_TARGET_ESP32S3 || CONFIG_IDF_TARGET_ESP32P4
     config.httpd.stack_size = SERVER_STACK_SIZE;
 #endif  
     config.prvtkey_pem = (const uint8_t*)serverCerts[0];
@@ -738,7 +858,7 @@ bool startWebServer() {
 #endif
     // HTTP server
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
-#if CONFIG_IDF_TARGET_ESP32S3
+#if CONFIG_IDF_TARGET_ESP32S3 || CONFIG_IDF_TARGET_ESP32P4
     config.stack_size = SERVER_STACK_SIZE;
 #endif
     config.server_port = HTTP_PORT;
@@ -796,7 +916,7 @@ bool startWebServer() {
   } else snprintf(startupFailure, SF_LEN, STARTUP_FAIL "Failed to start webserver %s", espErrMsg(res));
   if (!DBG_ON) esp_log_level_set("*", ESP_LOG_NONE); // suppress ESP_LOG_ERROR messages
   debugMemory("startWebserver");
-  if (startupFailure[0]) {
+  if (res != ESP_OK) {
     LOG_WRN("%s", startupFailure);
     return false;
   }

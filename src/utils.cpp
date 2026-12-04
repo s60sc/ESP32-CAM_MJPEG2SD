@@ -383,13 +383,13 @@ extern "C" {
 // Use internal on-chip temperature sensor (if present)
 uint8_t temprature_sens_read(); // sic
 }
-#elif CONFIG_IDF_TARGET_ESP32S3 || CONFIG_IDF_TARGET_ESP32C3 || CONFIG_IDF_TARGET_ESP32S2
+#elif CONFIG_IDF_TARGET_ESP32S3 || CONFIG_IDF_TARGET_ESP32C3 || CONFIG_IDF_TARGET_ESP32S2 || CONFIG_IDF_TARGET_ESP32P4
 #include "driver/temperature_sensor.h"
 static temperature_sensor_handle_t temp_sensor = NULL;
 #endif
 
 static void prepInternalTemp() {
-#if CONFIG_IDF_TARGET_ESP32S3 || CONFIG_IDF_TARGET_ESP32C3 || CONFIG_IDF_TARGET_ESP32S2
+#if CONFIG_IDF_TARGET_ESP32S3 || CONFIG_IDF_TARGET_ESP32C3 || CONFIG_IDF_TARGET_ESP32S2 || CONFIG_IDF_TARGET_ESP32P4
   // setup internal sensor
   temperature_sensor_config_t temp_sensor_config = TEMPERATURE_SENSOR_CONFIG_DEFAULT(20, 100);
   temperature_sensor_install(&temp_sensor_config, &temp_sensor);
@@ -402,7 +402,7 @@ float readInternalTemp() {
 #if CONFIG_IDF_TARGET_ESP32
   // convert on chip raw temperature in F to Celsius degrees
   intTemp = (temprature_sens_read() - 32) / 1.8f;  // value of 55 means not present
-#elif CONFIG_IDF_TARGET_ESP32S2 || CONFIG_IDF_TARGET_ESP32C3 || CONFIG_IDF_TARGET_ESP32S3
+#elif CONFIG_IDF_TARGET_ESP32S2 || CONFIG_IDF_TARGET_ESP32C3 || CONFIG_IDF_TARGET_ESP32S3 || CONFIG_IDF_TARGET_ESP32P4
     temperature_sensor_get_celsius(temp_sensor, &intTemp); 
 #endif
   return intTemp;
@@ -508,7 +508,7 @@ uint8_t lampLevel; // brightness of on board lamp led
 bool lampAuto = false; // if true in conjunction with pirUse and accelUse, switch on lamp when PIR or accelerometer activated at night
 bool lampNight; // if true, lamp comes on at night (not used)
 int lampMode; // how lamp is used
-int lampType; // type of lamp LED 
+int lampType = 0; // type of lamp LED 
 int lampActiveHi; // whether lamp lit when pulled Hi (true) or Lo (false)
 
 // Multiples of 2 from Rapid blink duration
@@ -529,7 +529,7 @@ struct LedStyle {
 TaskHandle_t ledHandle = NULL;
 static Brightness thisBright = (Brightness)lampLevel;
 static LedType thisLedType = (LedType)lampType;
-static DevStatus thisStatus = DevStatus::STARTING; // initial state 
+static DevStatus thisStatus = DevStatus::STARTING; // initial state  DevStatus enum must start with {READY, STARTING, FAILURE, ...
 static const uint32_t pwmFreqHz = 5000; // used by RGB3Pin and Mono
 static constexpr uint32_t kTickMs = 125; // duration of rapid blink in ms
 static bool lampInit = false;
@@ -556,14 +556,14 @@ constexpr LedStyle kStyles[] = {
   // DevStatus values applied in this order
   // first entry should always be solid white if different states not used
   {Color::White,  Blink::Solid},
-  {Color::Blue,   Blink::Medium},
-  {Color::Red,    Blink::Fast},
-  {Color::Green,  Blink::Solid},
-  {Color::Yellow, Blink::Slow},
-  {Color::Magenta, Blink::Rapid},
   {Color::Cyan,   Blink::Medium},
+  {Color::Red,    Blink::Rapid},
+  {Color::Blue,   Blink::Medium}, 
+  {Color::Green,  Blink::Solid},
+  {Color::Yellow, Blink::Fast},
+  {Color::Magenta, Blink::Slow},
 };
-static_assert(std::size(kStyles) > static_cast<size_t>(DevStatus::Count), "LedStyle must have an entry in order of each devStatus");
+static_assert(std::size(kStyles) >= static_cast<size_t>(DevStatus::Count), "LedStyle must have an entry in order of each devStatus");
 
 // Perceived % -> scale, gamma 2.2: round(255 * p^2.2)
 constexpr uint8_t kBrightnessScale[] = { 0, 12, 55, 135, 255 };   // Off/Low/Medium/High/Full
@@ -675,23 +675,28 @@ void applyState() {
 static void setupLamp() {
   // setup lamp LED according to type
   if (!lampInit) {
-    char val[12]; // Increased size for safe 32-bit integer conversion
+    char val[12];
+    bool lampCfgChanged = false; // only rewrite configs.txt when the board values differ
 #ifdef LED_GPIO_NUM
+    lampCfgChanged = (lampPin != LED_GPIO_NUM);
     lampPin = LED_GPIO_NUM;
     snprintf(val, sizeof(val), "%d", lampPin);
+#if !defined(STANDALONE)
     updateConfigVect("lampPin", val);
 #endif
+#endif // LED_GPIO_NUM
 #ifdef USE_WS2812
+    if (lampType != (int)LedType::WS2812) lampCfgChanged = true;
     lampType = (int)LedType::WS2812;
 #else
-    lampType = (int)LedType::Mono;
+    if (lampType == 0) lampType = (int)LedType::Mono;
 #endif
     snprintf(val, sizeof(val), "%d", lampType);
+#if !defined(STANDALONE)
     updateConfigVect("lampType", val);
+#endif
     thisLedType = (LedType)lampType;
-    
-    char lampStr[16]; // Increased size for safe string copy
-    
+    char lampStr[16];
     if (lampPin) {
       // hardware setup
       switch (thisLedType) {
@@ -712,29 +717,20 @@ static void setupLamp() {
           snprintf(lampStr, sizeof(lampStr), "Mono");
           break;
       }
-      
       applyState();
       m_change = false;
       writeLed(m_onColor);  // initial state
-      
       if (ledHandle == NULL) {
         if (xTaskCreateWithCaps(&ledTask, "ledTask", LED_STACK_SIZE, NULL, LED_PRI, &ledHandle, STACK_MEM) != pdPASS) {
           LOG_ERR("Failed to create ledTask");
           return; // Do not set lampInit to true if task creation fails
         }
       }
-      
       lampInit = true;
-      
-      if (lampLevel > 0) {
-        setLamp(lampLevel);
-      } else {
-        setLamp((uint8_t)Brightness::Medium);
-      }
-      
-#ifdef LED_GPIO_NUM
-      updateStatus("save", "0", true);
-#endif
+      lampLevel > 0 ? setLamp(lampLevel) : setLamp((uint8_t)Brightness::Medium);
+ #ifdef LED_GPIO_NUM
+      if (lampCfgChanged) updateStatus("save", "0", true);
+ #endif
       LOG_INF("%s LED available on pin %d", lampStr, lampPin);
     }
   } 
@@ -752,12 +748,17 @@ static void setLedBrightness(Brightness b) {
   applyState();
 }
 
-void setLamp(uint8_t lampVal) {
-  setLamp(DevStatus::READY, (Brightness)lampVal);
+void setLamp(uint8_t lampLevel) {
+  setLamp(DevStatus::READY, (Brightness)lampLevel);
 }
 
-void setLamp(DevStatus s, uint8_t lampVal) {
-  setLamp(s, (Brightness)lampVal);
+void setLamp(DevStatus s, uint8_t lampLevel) {
+  setLamp(s, (Brightness)lampLevel);
+}
+
+void setLamp(DevStatus s) {
+  if (lampType == (int)LedType::WS2812) setLamp(s, Brightness::Low);
+  else setLamp(s, Brightness::High);
 }
 
 void setLamp(DevStatus s, Brightness b) {
@@ -815,7 +816,7 @@ static void sleepTimer(bool startCycle) {
 }
 
 void goToSleep(bool deepSleep) {
-#if !CONFIG_IDF_TARGET_ESP32C3
+#if !CONFIG_IDF_TARGET_ESP32C3 && !CONFIG_IDF_TARGET_ESP32P4
   // if deep sleep, restarts with reset
   // if light sleep, restarts by continuing this function
   LOG_INF("Going into %s sleep", deepSleep ? "deep" : "light");
@@ -853,7 +854,7 @@ static void statusCheckTask(void* parameter) {
   while (true) {
     // regular status checks
     ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-    if (!dataFilesChecked) checkDataFiles();
+    checkDataFiles(); // returns at once when done, retries a failed download
     if (appSetupDone) doAppPing(timeSynchronized);
     checkScheduledRestart();
 #if INCLUDE_MQTT
@@ -867,18 +868,23 @@ void runStatusCheck() {
 }
 
 bool checkAppReady() {
-  if (!DBG_ON) esp_log_level_set("*", ESP_LOG_NONE); // suppress ESP_LOG_ERROR messages
-  appSetupDone = startupFailure[0] ? false : true;
-  if (startupFailure[0]) LOG_WRN("%s", startupFailure);
-  appSetupDone ? setLamp(DevStatus::READY, lampLevel) : setLamp(DevStatus::FAILURE, Brightness::Low);
-  return appSetupDone;
+  if (!DBG_ON) {
+    esp_log_level_set("*", ESP_LOG_NONE); // suppress ESP_LOG_ERROR messages
+    logReleaseEspLog();
+  }
+  // an app that sets it itself in appSetup() keeps its periodic retries (doAppPing) running after e.g. one failed boot download
+  bool ok = !startupFailure[0];
+  if (ok) appSetupDone = true;
+  if (!ok) LOG_WRN("%s", startupFailure);
+  ok ? setLamp(DevStatus::READY, lampLevel) : setLamp(DevStatus::FAILURE, Brightness::Low);
+  return ok;
 }
 
 bool utilsStartup() {
   bool res = false;
   initBrownout();
   sleepTimer(false);
-#if CONFIG_IDF_TARGET_ESP32S3
+#if CONFIG_IDF_TARGET_ESP32S3 || CONFIG_IDF_TARGET_ESP32P4
   STACK_MEM = psramFound() ? MALLOC_CAP_SPIRAM : MALLOC_CAP_INTERNAL;
 #else
   // Original ESP32 must use internal memory for stacks
@@ -915,6 +921,7 @@ bool utilsStartup() {
 // catch software resets due to brownouts
 //https://github.com/espressif/esp-idf/blob/master/components/esp_system/port/brownout.c
 
+#if !CONFIG_IDF_TARGET_ESP32P4
 #include "esp_private/system_internal.h"
 #include "esp_private/rtc_ctrl.h"
 #include "hal/brownout_ll.h"
@@ -952,3 +959,9 @@ static void initBrownout() {
     brownoutStatus = 0; 
   }
 }
+#else
+static void initBrownout() {
+  // ESP32-P4 uses LP_ANA/LP_SYS rather than legacy RTC_CNTL; rely on IDF default brownout handling
+  brownoutStatus = 0;
+}
+#endif

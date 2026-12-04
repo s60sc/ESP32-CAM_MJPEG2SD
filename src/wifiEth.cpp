@@ -16,9 +16,7 @@ bool dataFilesChecked = false;
 char portFwd[7] = "";
 float latLon[2] = {0};
 bool appSetupDone = false;
-
-static bool setupEspNow();
-
+bool setExtIP = true;
 
 /************************** Network (WiFi/Ethernet) **************************/
  
@@ -26,8 +24,8 @@ static bool setupEspNow();
 /** Use the web interface to configure wifi settings **/
 
 char hostName[MAX_HOST_LEN] = ""; // Default Host name
-char ST_SSID[MAX_HOST_LEN]  = ""; //Default router ssid
-char ST_Pass[MAX_PWD_LEN] = ""; //Default router passd
+char ST_SSID[MAX_HOST_LEN]  = ""; // Default router ssid
+char ST_Pass[MAX_PWD_LEN] = "";   // Default router passd
 
 // leave following blank for dhcp
 char ST_ip[MAX_IP_LEN]  = ""; // Static IP
@@ -58,6 +56,7 @@ char Auth_Pass[MAX_PWD_LEN] = "";
 int responseTimeoutSecs = 10; // time to wait for FTP or SMTP response
 bool allowAP = true;  // set to true to allow AP to startup if cannot connect to STA (router)
 uint32_t wifiTimeoutSecs = 30; // how often to check wifi status
+bool wifiPower = false; // 15dbm
 static bool APstarted = false;
 esp_ping_handle_t pingHandle = NULL;
 bool usePing = true;
@@ -67,10 +66,39 @@ char timezone[FILE_NAME_LEN] = "GMT0";
 char ntpServer[MAX_HOST_LEN] = "pool.ntp.org";
 
 int netMode = 0; // 0=WiFi only, 1=Ethernet only, 2=Ethernet+AP
+// only route AP clients into the LAN (NAPT) when the AP is password protected
+static inline bool apNaptAllowed() { return strlen(AP_Pass) >= 8; }
+static bool ethWaitLink = false; // Ethernet chip up but no link/IP at boot, fell back to WiFi; restart when cable gives an IP
+static bool ethFallback = false; // Ethernet configured but failed at boot, running on WiFi
+static uint8_t pingFails = 0;    // consecutive gateway ping failures
+#define PING_FAIL_LINK_DOWN 255
 
+
+#if CONFIG_IDF_TARGET_ESP32P4
+// Waveshare ESP32-P4-NANO onboard IP101GRI RMII PHY
+#ifndef ETH_PHY_TYPE
+#define ETH_PHY_TYPE  ETH_PHY_IP101
+#endif
+#ifndef ETH_PHY_ADDR
+#define ETH_PHY_ADDR  1
+#endif
+#ifndef ETH_PHY_MDC
+#define ETH_PHY_MDC   31
+#endif
+#ifndef ETH_PHY_MDIO
+#define ETH_PHY_MDIO  52
+#endif
+#ifndef ETH_PHY_POWER
+#define ETH_PHY_POWER 51
+#endif
+#ifndef ETH_CLK_MODE
+#define ETH_CLK_MODE  EMAC_CLK_EXT_IN
+#endif
+#else
 // LAN8720
 #define ETH_PHY_ADDR  0 
 #define ETH_CLK_MODE  ETH_CLOCK_GPIO0_IN // external clock from crystal oscillator
+#endif
 
 static const char* wifiModes[] = {"NULL", "STA", "AP", "STA+AP", "NAN"};
 
@@ -146,9 +174,17 @@ static void onNetEvent(arduino_event_id_t event, arduino_event_info_t info) {
       }
       break;
     }
-    case ARDUINO_EVENT_WIFI_STA_GOT_IP: 
-      LOG_INF("Wifi Station IP, use '%s://%s' to connect", useHttps ? "https" : "http", formatIPstr()); 
+    case ARDUINO_EVENT_WIFI_STA_GOT_IP:
+      LOG_INF("Wifi Station IP, use '%s://%s' to connect", useHttps ? "https" : "http", formatIPstr());
       if (pingHandle == NULL) startPing(); // Start ping monitor when IP is guaranteed
+#ifdef IS_ADBLOCKER
+      if (APstarted && netMode == 0 && ST_SSID[0]) {
+        // fallback hotspot no longer needed once the router is back
+        LOG_INF("Router connected again, stopping fallback hotspot");
+        WiFi.AP.end();
+        APstarted = false;
+      }
+#endif
       break;
     case ARDUINO_EVENT_WIFI_STA_LOST_IP: LOG_INF("Wifi Station lost IP"); break;
     case ARDUINO_EVENT_WIFI_AP_STAIPASSIGNED: break;
@@ -165,8 +201,14 @@ static void onNetEvent(arduino_event_id_t event, arduino_event_info_t info) {
     case ARDUINO_EVENT_ETH_CONNECTED: LOG_INF("Ethernet connected, MAC: %s", ETH.macAddress().c_str()); break;
     case ARDUINO_EVENT_ETH_STOP: LOG_INF("Ethernet Stopped"); break;
     case ARDUINO_EVENT_ETH_GOT_IP: {
+      if (ethWaitLink) {
+        // local change: cable plugged in after a WiFi fallback, restart to run on Ethernet
+        ethWaitLink = false;
+        doRestart("Ethernet link now available");
+        break;
+      }
       LOG_INF("Ethernet IP, use '%s://%s' to connect", useHttps ? "https" : "http", formatIPstr()); 
-      if (netMode == 2) WiFi.AP.enableNAPT(true);
+      if (netMode == 2 && apNaptAllowed()) WiFi.AP.enableNAPT(true);
       if (pingHandle == NULL) startPing(); // Start ping monitor when IP is guaranteed
       break;
     }
@@ -212,14 +254,12 @@ static void setWifiAP() {
       // set static ip
       WiFi.AP.config(_ip, _gw, _sn);
     } 
-    WiFi.AP.enableNAPT(true);
+    if (apNaptAllowed()) WiFi.AP.enableNAPT(true);
+    else LOG_WRN("AP has no password: open for setup only, no routing to LAN. Set 'AP Mode Wifi Password'");
     WiFi.AP.create(AP_SSID, AP_Pass, WiFi.channel());
     // allow AP time to start
     uint32_t t0 = millis();
     while (!APstarted && millis() - t0 < 2000) delay(50);
-#if defined(ESPNOW_SENDER) || defined(ESPNOW_RECEIVER)
-    setupEspNow();
-#endif
     debugMemory("setWifiAP");
   }
 }
@@ -262,15 +302,17 @@ static void predefEthPins() {
 }
 
 static bool startEth(bool firstcall) {
-  // Initialize Ethernet (W5500) via SPI, only viable on ESP32-S3 board
-  // Internal on ESP32-S3-ETH board, or use separate external board
+  // Initialize Ethernet (W5500 via SPI on S3, LAN8720 RMII on ESP32, IP101GRI RMII on ESP32-P4)
+#if CONFIG_IDF_TARGET_ESP32P4
+  if (true) {
+#else
   if (ethCS != -1) {
+#endif
     if (!firstcall) {
       // reset after ping failure
       ETH.end();
       // Give PHY time to fully de-assert
-      unsigned long phySettle = millis() + 5000; // 5 secs
-      while (millis() < phySettle) yield();
+      delay(5000);
     }
 #if CONFIG_IDF_TARGET_ESP32S3
     if (!ETH.begin(ETH_PHY_W5500,
@@ -305,7 +347,22 @@ static bool startEth(bool firstcall) {
     }
  #endif
 #endif
+#if CONFIG_IDF_TARGET_ESP32P4
+    int mdc = (ethCS >= 0) ? ethCS : ETH_PHY_MDC;
+    int mdio = (ethInt >= 0) ? ethInt : ETH_PHY_MDIO;
+    int pwr = (ethRst >= 0) ? ethRst : ETH_PHY_POWER;
+    if (!ETH.begin(ETH_PHY_TYPE,
+                   ETH_PHY_ADDR,
+                   mdc,
+                   mdio,
+                   pwr,
+                   ETH_CLK_MODE)) {
+      LOG_WRN("Ethernet IP101 init failed");
+      return false;
+    }
+#endif
 
+    if (hostName[0]) ETH.setHostname(hostName); // show device name in router DHCP list
     // Apply static IP to Ethernet if configured in existing fields
     if (strlen(ST_ip) > 1) {
       IPAddress _ip, _gw, _sn, _ns1, _ns2;
@@ -328,12 +385,15 @@ static bool startEth(bool firstcall) {
   while (!ETH.linkUp() && millis() - startAttemptTime < 8000) delay(100);
   if (!ETH.linkUp()) {
     LOG_WRN("Ethernet link not up");
+    ethWaitLink = true;
     return false; // Abort early to prevent resource leaks
   }
   startAttemptTime = millis();
-  while (!ETH.localIP() && millis() - startAttemptTime < 8000) delay(100);
+  // 30 s for DHCP (was 8 s) - slow routers / STP switches caused fallback + restart loops
+  while (!ETH.localIP() && millis() - startAttemptTime < 30000) delay(100);
   if (!ETH.localIP()) {
     LOG_WRN("Ethernet no IP yet");
+    ethWaitLink = true;
     return false; // Abort early to prevent resource leaks
   }
   setupMdnsHost();
@@ -387,11 +447,16 @@ static bool startWifi(bool firstcall = true) { // firstcall: true on initial inv
 #else
       WiFi.setSleep(true); // Setup modem sleep to configure association latency(Options: true/WIFI_PS_MIN_MODEM - for energy efficiency, false/WIFI_PS_NONE - for stable ping.
 #endif
-      WiFi.setTxPower(WIFI_POWER_15dBm); // Set the Wi-Fi transmit power(range vs energy efficiency). Options: WIFI_POWER_19_5dBm, WIFI_POWER_15dBm, WIFI_POWER_8_5dBm, WIFI_POWER_2dBm, etc ...(see the documentation)
+      // Set the Wi-Fi transmit power(range vs energy efficiency). Options: WIFI_POWER_19_5dBm, WIFI_POWER_15dBm, WIFI_POWER_8_5dBm, WIFI_POWER_2dBm, etc
+      wifiPower ? WiFi.setTxPower(WIFI_POWER_19_5dBm) : WiFi.setTxPower(WIFI_POWER_15dBm);
       WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN); // Options: WIFI_FAST_SCAN or WIFI_ALL_CHANNEL_SCAN; fast vs reliable - helps with hopping STA
       WiFi.setSortMethod(WIFI_CONNECT_AP_BY_SIGNAL); // Options: WIFI_CONNECT_AP_BY_SIGNAL or WIFI_CONNECT_AP_BY_SECURITY
       WiFi.persistent(false); // Disable NVS flash writes for Wi-Fi credentials.
+#ifdef IS_ADBLOCKER
+      WiFi.STA.setAutoReconnect(true);
+#else
       WiFi.STA.setAutoReconnect(false); // Disable auto-reconnect to manage connection lifecycle manually.
+#endif
       WiFi.STA.setHostname(hostName); // Assign custom hostname for DHCP/DNS resolution.
       vTaskDelay(pdMS_TO_TICKS(1)); // Yield to allow Wi-Fi driver task to process initialization.
     }
@@ -461,12 +526,26 @@ static bool startWifi(bool firstcall = true) { // firstcall: true on initial inv
     }
   } 
 
+  if (!firstcall) wlStat = WiFi.STA.status(); // local change: was left at WL_NO_SSID_AVAIL, so the AP always started
+#ifdef IS_ADBLOCKER
+  // AdBlocker: start the hotspot only when needed - Eth+AP mode, no router configured (first-time
+  // setup), or allowAP set and the network failed. A fallback hotspot must have a password: an open
+  // one gave anyone in radio range the admin page whenever the router or cable was briefly down.
+  bool provisioning = !ST_SSID[0] && !ethFallback;
+  bool fallback = allowAP && (ethFallback || (ST_SSID[0] && wlStat != WL_CONNECTED));
+  if (fallback && !provisioning && netMode != 2 && strlen(AP_Pass) < 8) {
+    LOG_WRN("Fallback hotspot not started: set an AP Mode Wifi Password (8+ characters) to enable it");
+    fallback = false;
+  }
+  if (netMode == 2 || provisioning || fallback) {
+#else
   // Fallback to AP mode if STA connection failed or AP is explicitly allowed.
   if (allowAP ||
     wlStat == WL_NO_SSID_AVAIL ||
     wlStat == WL_CONNECT_FAILED ||
     wlStat == WL_DISCONNECTED ||
     wlStat == WL_IDLE_STATUS) {
+#endif
     setWifiAP(); // Configure and start Access Point for provisioning or fallback access.
     // Fix Silent Initialization Failure: Verify AP actually started and has an IP.
     // This prevents waiting indefinitely for an IP that will never arrive if WiFi.softAP() fails.
@@ -481,8 +560,8 @@ static bool startWifi(bool firstcall = true) { // firstcall: true on initial inv
     }
   }
   
-  // Start mDNS only on the ESP32-S3 and only if the Station obtained a valid IP address.
-#if CONFIG_IDF_TARGET_ESP32S3
+  // Start mDNS on ESP32-S3 / ESP32-P4 if the Station obtained a valid IP address.
+#if CONFIG_IDF_TARGET_ESP32S3 || CONFIG_IDF_TARGET_ESP32P4
   if (netMode == 0) {
     if ((uint32_t)WiFi.localIP() != 0) {
       setupMdnsHost();
@@ -503,6 +582,7 @@ static void timeSyncCallback(struct timeval *tv) {
   // wait for local time to sync with NTP server
   LOG_INF("Time synced with NTP: %s, using timezone: %s", ntpServer, timezone);
   timeSynchronized = true;
+  runStatusCheck(); // run checks waiting for a valid clock (e.g. HTTPS downloads) now, not at the next ping (~30 s)
 }
 
 // Helper to wait for network interface to become ready (synchronous barrier)
@@ -513,14 +593,16 @@ static bool waitForNetworkConnection(uint32_t timeoutMs) {
     if (netMode > 0 && ETH.linkUp() && ETH.localIP() != IPAddress(0, 0, 0, 0)) {
       return true;
     }
-    // Check WiFi STA
-    if (WiFi.status() == WL_CONNECTED && WiFi.localIP() != IPAddress(0, 0, 0, 0)) {
-      return true;
-    }
-    // Check WiFi AP (Network is ready as soon as AP is started and has an IP)
-    if (WiFi.getMode() == WIFI_AP || WiFi.getMode() == WIFI_AP_STA) {
-      if (WiFi.softAPIP() != IPAddress(0, 0, 0, 0)) {
+    if (netMode != 1) {
+      // Check WiFi STA
+      if (WiFi.status() == WL_CONNECTED && WiFi.localIP() != IPAddress(0, 0, 0, 0)) {
         return true;
+      }
+      // Check WiFi AP (Network is ready as soon as AP is started and has an IP)
+      if (WiFi.getMode() == WIFI_AP || WiFi.getMode() == WIFI_AP_STA) {
+        if (WiFi.softAPIP() != IPAddress(0, 0, 0, 0)) {
+          return true;
+        }
       }
     }
     // Yield to FreeRTOS scheduler, prevent watchdog trigger
@@ -544,17 +626,20 @@ bool startNetwork(bool firstcall) {
     // Ethernet or Eth+AP
     if (startEth(firstcall)) {
       if (netMode == 1) {
-        // Quiet mode: stop WiFi/BLE radios for RF silence
+        // Quiet mode: stop WiFi/BLE radios for RF silence (skip on P4 to avoid waking C6 via esp-hosted)
+#if !CONFIG_IDF_TARGET_ESP32P4
         WiFi.mode(WIFI_OFF);
 #ifdef APP_BT_ENABLED
         if (btStarted()) btStop();
+#endif
 #endif
         networkReady = true;
       }
     } else {
       LOG_WRN("Ethernet start failed, falling back to WiFi");
-      ETH.end();
+      if (!ethWaitLink) ETH.end(); // keep a started chip running to detect a later cable
       netMode = 0;
+      ethFallback = true;
       // Anti-pattern fix: Only disable NAPT if WiFi AP mode is currently active
       if (WiFi.getMode() == WIFI_AP || WiFi.getMode() == WIFI_AP_STA) {
         WiFi.AP.enableNAPT(false);
@@ -585,12 +670,12 @@ bool startNetwork(bool firstcall) {
 
   // Web server start is a critical step for overall success
   bool webServerReady = false;
-  bool isAPMode = (WiFi.getMode() == WIFI_AP || WiFi.getMode() == WIFI_AP_STA);
+  bool isAPMode = (netMode != 1) && (WiFi.getMode() == WIFI_AP || WiFi.getMode() == WIFI_AP_STA);
   
-  // Always enable the web server when in WiFi Access Point mode
-  if (networkReady || isAPMode) {
-    webServerReady = startWebServer();
-  }
+  // always start the web server (binds all interfaces): a station that connects after
+  // the boot timeout, or a cable plugged in later, must still reach the page
+  (void)isAPMode;
+  webServerReady = startWebServer();
   
 #ifdef DEV_ONLY
   devCheck();
@@ -618,14 +703,10 @@ bool startNetwork(bool firstcall) {
         break;
       }
       // Yield to FreeRTOS scheduler
-      vTaskDelay(pdMS_TO_TICKS(1000)); 
+      vTaskDelay(pdMS_TO_TICKS(100));
     }
   }
-  
-  if (res) {
-    getExtIP();
-    LOG_INF("MAC Addr: %s", netMacAddress());
-  }
+  if (res) LOG_INF("MAC Addr: %s", netMacAddress());
   return res;
 }
 
@@ -715,7 +796,11 @@ static void pingSuccess(esp_ping_handle_t hdl, void *args) {
     }
   }
   resetWatchDog(0, wifiTimeoutSecs * 1000 * 2);
-  if (dataFilesChecked) resetCrashLoop();
+  // crash-loop flag is now cleared by a 2 min uptime timer (utilsLog.cpp)
+  if (pingFails) {
+    if (pingFails != PING_FAIL_LINK_DOWN) LOG_INF("Gateway answers ping again");
+    pingFails = 0;
+  }
   runStatusCheck();
 }
 
@@ -724,35 +809,39 @@ static void pingTimeout(esp_ping_handle_t hdl, void *args) {
   // but some routers may not respond to ping - https://github.com/s60sc/ESP32-CAM_MJPEG2SD/issues/221
   // so setting usePing to false ignores ping failure if connection still present
   resetWatchDog(0, wifiTimeoutSecs * 1000 * 2);
+  // esp_eth / DHCP and the WiFi driver recover link and address by themselves; act only when the
+  // problem persists, and on Ethernet never fall back to WiFi at runtime.
+  const uint8_t maxFails = 10; // ~6 min at the default 30 s interval
   if (netMode > 0) {
-    if (usePing) {
-      LOG_WRN("Failed to ping gateway, restart ethernet ...");
-      startNetwork(false);
+    if (!ETH.linkUp()) {
+      if (pingFails != PING_FAIL_LINK_DOWN) LOG_WRN("Ethernet link down, waiting for cable / switch");
+      pingFails = PING_FAIL_LINK_DOWN;
     } else {
-      if (netIsConnected()) runStatusCheck();
-      else {
-        LOG_WRN("Disconnected, restart ethernet ...");
-        startNetwork(false);
-      }
+      if (pingFails == PING_FAIL_LINK_DOWN) pingFails = 0;
+      if (!usePing && netIsConnected()) pingFails = 0; // router that ignores ping
+      else if (++pingFails >= maxFails) {
+        doRestart(netIsConnected() ? "Ethernet up but gateway unreachable" : "Ethernet link up but no IP address");
+      } else LOG_WRN("Gateway not answering ping (%u/%u)", pingFails, maxFails);
     }
-  } else {
-    if (ST_SSID[0]) {
-      wl_status_t wStat = WiFi.STA.status();
-      if (wStat != WL_NO_SSID_AVAIL && wStat != WL_NO_SHIELD) {
-        if (wStat == WL_CONNECTED && dataFilesChecked) resetCrashLoop(); // for routers that dont answer pings
-        if (usePing) {
-          LOG_WRN("Failed to ping gateway, restart wifi ...");
-          startWifi(false);
-        } else {
-          if (wStat == WL_CONNECTED) runStatusCheck();
-          else {
-            LOG_WRN("Disconnected, restart wifi ...");
-            startWifi(false);
-          }
-        }
+  } else if (ST_SSID[0]) {
+    wl_status_t wStat = WiFi.STA.status();
+    if (wStat != WL_CONNECTED) {
+      if (++pingFails % 4 == 1) {
+        LOG_WRN("WiFi not connected (%s), reconnecting ...", wifiStatusStr(wStat));
+        WiFi.STA.reconnect();
       }
-    }
+#ifdef IS_ADBLOCKER
+      if (allowAP && !APstarted && strlen(AP_Pass) >= 8 && pingFails >= 4) setWifiAP(); // fallback hotspot
+#endif
+    } else if (usePing) {
+      if (++pingFails >= 4) {
+        LOG_WRN("Failed to ping gateway, reconnecting WiFi ...");
+        WiFi.STA.reconnect();
+        pingFails = 0;
+      }
+    } else pingFails = 0;
   }
+  runStatusCheck();
 }
 
 static bool startPing() {
@@ -788,14 +877,15 @@ void stopPing() {
   }
 }
 
-#define EXT_IP_HOST "ipwhois.app"
-#define EXT_IP_PATH "/json"
+#define EXT_IP_HOST "ipwho.is"
+#define EXT_IP_PATH "/"
 char extIP[MAX_IP_LEN] = "Not assigned"; // router external IP
 bool doGetExtIP = true;
 
 void getExtIP() {
+#ifndef AUXILIARY
   // Get external IP address
-  if (doGetExtIP) { 
+  if (doGetExtIP && setExtIP) { 
     NetworkClient hclient;
     if (remoteServerConnect(hclient, EXT_IP_HOST, HTTP_PORT, GETEXTIP)) {
       HTTPClient http;
@@ -813,13 +903,14 @@ void getExtIP() {
               updateStatus("save", "0");
               externalAlert("External IP changed", extIP);
             } else LOG_INF("External IP: %s", extIP);
+            setExtIP = false;
           } else LOG_WRN("'ip' field not present");
           
           if (getJsonValue(payload.c_str(), "latitude", jsonVal)) latLon[0] = atof(jsonVal);
           else LOG_WRN("'latitude' field not present");
           if (getJsonValue(payload.c_str(), "longitude", jsonVal)) latLon[1] = atof(jsonVal);
           else LOG_WRN("'longitude' field not present");
-        } else LOG_WRN("External IP request failed, error: %s", http.errorToString(httpCode).c_str());    
+        } else LOG_WRN("External IP request failed, error: %d %s", httpCode, http.errorToString(httpCode).c_str());    
         
         if (httpCode != HTTP_CODE_OK) doGetExtIP = false;
         http.end();
@@ -827,6 +918,7 @@ void getExtIP() {
       remoteServerClose(hclient);
     }
   }
+#endif // AUXILIARY
 }
 
 
@@ -929,226 +1021,3 @@ void remoteServerReset() {
   // reset fail counts
   for (uint8_t i = 0; i < REMFAILCNT; i++) failCounts[i] = 0;
 }
-
-
-/******************** ESP-NOW sender or receiver ************************/
-
-#if defined(ESPNOW_SENDER) || defined(ESPNOW_RECEIVER) 
-
-#include <esp_now.h>
-#include <esp_wifi.h>
-
-// configuration
-
-#define CH_MIN 1
-#define CH_MAX 13
-#define CH_PROBE 0xF2
-#define CH_REPLY 0xF3
-#define PROBES_PER_CHANNEL 3
-#define REPLY_WAIT_MS 200 // 60
-#define HEARTBEAT_INTERVAL 250  // ms, sender: max silence before a heartbeat
-#define HEARTBEAT_TIMEOUT  750  // ms, receiver: silence before link is lost
-#define RX_QUEUE_LEN  32
-#define PKT_LEN 6
-
-static const uint8_t BROADCAST_ADDR[PKT_LEN] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
-static uint8_t otherMAC[PKT_LEN] = {0};
-static uint8_t ch = 0;
-static uint32_t lastCommandSend = 0;
-static bool firstOK = true;
-static bool firstFail = true;
-std::atomic<bool> gotReply = false;
-TaskHandle_t espNowHandle = NULL;
-
-static QueueHandle_t rxQueue;
-static std::atomic<uint32_t> lastReceive = 0;
-static bool linkUp = false;
-
-void sendCommandEspNow(const AppDataPacket &p) {
-  // Normal commands (not heartbeat) update lastCommandSend.
-  esp_err_t result = esp_now_send(otherMAC, (uint8_t*)&p, PKT_LEN);
-  if (result == ESP_OK) lastCommandSend = millis();
-}
-
-static void macToString(const uint8_t* mac, char* out) {
-  snprintf(out, 18, "%02X:%02X:%02X:%02X:%02X:%02X",  mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
-}
-
-static bool parseMAC(const char* macstr = "") {
-  // parse MAC string into array
-  unsigned int b[6];
-  if (sscanf(macstr, "%x:%x:%x:%x:%x:%x", &b[0], &b[1], &b[2], &b[3], &b[4], &b[5]) != 6) return false;
-  else for (int i = 0; i < 6; i++) otherMAC[i] = static_cast<uint8_t>(b[i]);
-  return true;
-}
-
-static void processHeartbeat() {
-  // Heartbeat deliberately not sent through sendCommand().
-  if (otherMAC[0]) {
-    uint32_t now = millis();
-    if (now - lastCommandSend < HEARTBEAT_INTERVAL) return;
-    AppDataPacket p;
-    p.command = HB_PING;
-    esp_now_send(otherMAC, (uint8_t*)&p, PKT_LEN);
-
-    // Treat heartbeat as the start of the next heartbeat period.
-    lastCommandSend = now;
-  }
-}
-
-static void OnDataSent(const wifi_tx_info_t* info, esp_now_send_status_t status) {
-  char macstr[18];
-  // suppress multiple messages when state changes
-  if (status == ESP_NOW_SEND_SUCCESS ) {
-    if (firstOK) {
-      macToString(info->des_addr, macstr);
-      LOG_INF("Sent to %s", macstr);
-      firstOK = false;
-      firstFail = true;
-    }
-  } else {
-    if (firstFail) {
-      macToString(info->des_addr, macstr);
-      LOG_WRN("Failed to send to %s", macstr);
-      firstOK = true;
-      firstFail = false;
-    }
-  } 
-}
-
-static bool setChannel(uint8_t ch) {
-  return esp_wifi_set_channel(ch, WIFI_SECOND_CHAN_NONE) == ESP_OK;
-}
-
-static bool scanForReceiver() {
-  AppDataPacket p;
-  p.command = CH_PROBE;
-  for (ch = CH_MIN; ch <= CH_MAX; ch++) {
-    if (!setChannel(ch)) continue;
-    LOG_INF("Try channel %u", ch);
-    for (uint8_t i = 0; i < PROBES_PER_CHANNEL; i++) {
-      esp_now_send(BROADCAST_ADDR, (uint8_t*)&p, PKT_LEN);
-      uint32_t start = millis();
-      while (millis() - start < REPLY_WAIT_MS) {
-        if (otherMAC[0]) {
-          char macstr[18];
-          macToString(otherMAC, macstr);
-          LOG_INF("Reply on channel %u from %s", ch, macstr);
-          return true;
-        }
-        delay(1);
-      }
-    }
-  }
-  return false;
-}
-
-static bool addPeer(const uint8_t* mac) {
-  esp_now_peer_info_t peerInfo = {};
-  memcpy(peerInfo.peer_addr, mac, 6);
-  peerInfo.channel = 0; // 0 = current channel (set above)
-  peerInfo.ifidx = WIFI_IF_AP;
-  peerInfo.encrypt = false;
-  esp_err_t err = esp_now_add_peer(&peerInfo);
-  if (err != ESP_OK) {
-    LOG_WRN("Failed to add ESP-NOW peer: %s", esp_err_to_name(err) );
-    return false;
-  } else {
-    char macstr[18];
-    macToString(mac, macstr);
-    LOG_INF("ESP-NOW Sender AP MAC: %s using channel: %d", macstr, ch);
-  }
-  return true;
-}
-
-static void onReceive(const esp_now_recv_info_t* info, const uint8_t* data, int len) {
-  // validate, timestamp and queue received data
-  if (len != sizeof(AppDataPacket)) return;
-  if (!otherMAC[0]) memcpy(otherMAC, info->src_addr, PKT_LEN);
-  lastReceive.store(millis(), std::memory_order_relaxed);
-  xQueueSend(rxQueue, data, 0);   // drops the packet if the queue is full
-}
-
-static void processReceiver() {
-  AppDataPacket p;
-  while (xQueueReceive(rxQueue, &p, 0) == pdTRUE) {
-    if (!linkUp) {
-      linkUp = true;
-      espNowLinkRestored();
-    }
-    switch(p.command) {
-      case HB_PING:
-        p.command = HB_PONG;
-        esp_now_send(otherMAC, (uint8_t*)&p, PKT_LEN);
-      break;
-      case HB_PONG:
-      break; 
-      case CH_PROBE:
-        // receiver obtains sender MAC and replies
-        addPeer(otherMAC);
-        p.command = CH_REPLY;
-        esp_now_send(otherMAC, (uint8_t*)&p, PKT_LEN);
-      break;
-      case CH_REPLY:
-        // sender obtains Receiver MAC
-        esp_now_del_peer(BROADCAST_ADDR);
-        addPeer(otherMAC);
-      break;
-      default: 
-        appControllerCommand(p);
-      break;
-    }
-  }
-
-  // Signed difference, so a timestamp set by the callback just now cannot underflow
-  int32_t age = (int32_t)(millis() - lastReceive.load(std::memory_order_relaxed));
-  if (linkUp && age > HEARTBEAT_TIMEOUT) {
-    linkUp = false;
-    espNowLinkLost();
-  }
-}
-
-static void espNowTask (void* parameter) {
-  // runs at periodic interval 
-  TickType_t lastWake = xTaskGetTickCount(); 
-  while (true) {
-      processReceiver();
-#ifdef ESPNOW_SENDER
-      processHeartbeat();
-#endif
-    const TickType_t period = pdMS_TO_TICKS(20); // 50Hz
-    vTaskDelayUntil(&lastWake, period);
-  }
-  vTaskDelete(NULL);
-}
-
-static bool setupEspNow() {
-  if (esp_now_init() != ESP_OK) {
-    LOG_WRN("ESP-NOW init failed");
-    return false;
-  }
-  esp_now_register_send_cb(OnDataSent);
-  rxQueue = xQueueCreate(RX_QUEUE_LEN, sizeof(AppDataPacket));
-  if (esp_now_register_recv_cb(onReceive) != ESP_OK) {
-    LOG_WRN("Failed to register receiver callback");
-    return false;
-  }
-#ifdef ESPNOW_SENDER
-  // find a compatible receiver
-  addPeer(BROADCAST_ADDR);
-  if (!scanForReceiver()) {
-    LOG_WRN("Failed to find Receiver");
-    return false;
-  }
-#else
-  LOG_INF("ESP-NOW Receiver AP MAC: %s listening on channel: %ld", WiFi.AP.macAddress().c_str(), WiFi.channel()); 
-#endif
-  if (!espNowHandle) xTaskCreate(&espNowTask, "espNowTask", ESPNOW_STACK_SIZE, NULL, ESPNOW_PRI, &espNowHandle);
-  if (!espNowHandle) {
-    LOG_WRN("Failed to create espNowTask");
-    return false;
-  }
-  return true;
-}
-
-#endif // ESPNOW_SENDER || ESPNOW_RECEIVER

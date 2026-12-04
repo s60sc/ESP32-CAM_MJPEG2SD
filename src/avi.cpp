@@ -34,10 +34,11 @@ footer:
 */
 
 #include "appGlobals.h"
-// Set to 1 to omit trailing idx1 index (The code skips the final index write to the SD card. A shorter write time reduces the chance of file corruption if the power stops suddenly.)
-#define AVI_OMIT_INDEX 0
 
 #ifndef AUXILIARY
+
+// Set to 1 to omit trailing idx1 index (The code skips the final index write to the SD card. A shorter write time reduces the chance of file corruption if the power stops suddenly.)
+#define AVI_OMIT_INDEX 0
 
 // avi header data
 const uint8_t dcBuf[4] = {0x30, 0x30, 0x64, 0x63};   // 00dc

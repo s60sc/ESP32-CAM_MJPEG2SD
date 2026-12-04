@@ -3,7 +3,8 @@ Usage:
   char value[FILE_NAME_LEN]; // Caller must ensure buffer is at least FILE_NAME_LEN bytes.
   String json = http.getString();
   getJsonValue(json.c_str(), "find", value, nullptr, 1); // 'value' contains the returned string.
-  // s60sc 2026
+
+  s60sc 2026
 */
 
 #include "appGlobals.h"

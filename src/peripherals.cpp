@@ -655,8 +655,8 @@ static float moveData[4] = {0};
 static const float GEOFENCE_HOME_ACCURACY_M = 5.0f;  // set RTH home if sufficiently accurate fix
 
 static bool setupGNSS() {
-  // GNSS prep using UART 0 for ESP32C3
-  if (gnssRxdPin >= 0 && gnssTxdPin >= 0) {
+  // GNSS prep using UART0
+  if (gnssRxdPin != gnssTxdPin) {
     // first try connecting at default baud rate
     delay(100);
     monitorOpen = false;

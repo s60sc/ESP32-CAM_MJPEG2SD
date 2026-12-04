@@ -22,6 +22,8 @@
 
 #include "appGlobals.h"
 
+#ifndef AUXILIARY
+
 #if INCLUDE_TINYML
 #include TINY_ML_LIB
 #endif
@@ -48,8 +50,6 @@ uint8_t nightSwitch = 20; // initial white level % for night/day switching
 float motionVal = 8.0f; // initial motion sensitivity setting
 uint8_t* motionJpeg = nullptr;
 size_t motionJpegLen = 0;
-
-#ifndef AUXILIARY
 
 #if INCLUDE_NEW_JPG
 // use esp_new_jpeg library instead of built in
