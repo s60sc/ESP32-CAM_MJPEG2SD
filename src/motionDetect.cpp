@@ -1,4 +1,3 @@
-
 /* 
  Detect movement in sequential images using background subtraction.
  
@@ -7,7 +6,7 @@
  Bitmaps can either be color or grayscale. Color requires triple memory
  of grayscale and more processing.
 
- The amount of change between images will depend on the frame rate.
+ The amount of change between images will depend on frame rate.
  A faster frame rate will need a higher sensitivity
 
  When frame size is changed the OV2640 outputs a few glitched frames whilst it 
@@ -79,35 +78,41 @@ static bool jpg2rgb(const uint8_t* src, size_t src_len, uint8_t* out, uint8_t sc
 
 /**********************************************************************************/
 
-
 bool isNight(uint8_t nightSwitch) {
-  // check if night time for suspending recording
-  // or for switching relay if enabled
+  // Check if night time for suspending recording or for switching relay if enabled.
   static bool nightTime = false;
   static uint16_t nightCnt = 0;
+  
+  // Read the global lightLevel variable once to ensure consistent evaluation.
+  const uint8_t currentLight = lightLevel;
+  
+  // Prevent invalid debounce periods that cause immediate state changes.
+  const uint16_t safeNightFrames = (detectNightFrames > 0) ? static_cast<uint16_t>(detectNightFrames) : 1;
+
   if (nightTime) {
-    if (lightLevel > nightSwitch) {
-      // light image
-      if (nightCnt > 0) nightCnt--;
-      // signal day time after given sequence of light frames
+    if (currentLight > nightSwitch) {
+      if (nightCnt > 0) {
+        nightCnt--; // Decrement the debounce counter.
+      }
       if (nightCnt == 0) {
-        nightTime = false;
+        nightTime = false; // Transition to day time.
         LOG_INF("Day time");
       }
+    } else {
+      nightCnt = safeNightFrames; // Maintain night state and reset the debounce counter.
     }
   } else {
-    if (lightLevel < nightSwitch) {
-      // dark image
-      nightCnt++;
-      // signal night time after given sequence of dark frames
-      if (nightCnt > detectNightFrames) {
-        nightTime = true;     
-        nightCnt = detectNightFrames;           
-        LOG_INF("Night time"); 
+    if (currentLight < nightSwitch) {
+      nightCnt++; // Increment the debounce counter.
+      if (nightCnt > safeNightFrames) {
+        nightTime = true; // Transition to night time.
+        nightCnt = safeNightFrames; // Reset counter to the maximum debounce value.
+        LOG_INF("Night time");
       }
     } else {
-      // back to light while not yet in nightTime: reset counter
-      if (nightCnt > 0) nightCnt--;
+      if (nightCnt > 0) {
+        nightCnt--; // Decrement the debounce counter on a false alarm.
+      }
     }
   } 
   return nightTime;
@@ -369,31 +374,40 @@ static void rgbToGray(uint8_t* buffer, int width, int height) {
 }
 
 #if INCLUDE_TINYML
-static uint8_t* currBuff = nullptr;
+static uint8_t* tinyMlCurrBuff = nullptr;
 
 static int getImageData(size_t offset, size_t length, float *out_ptr) {
-  // copy to features as grayscale or RGB
+  // copy to features as grayscale or RGB with explicit uint32_t casts to prevent signed integer overflow
   size_t pixelPtr = offset * colorDepth;
   size_t out_ptr_idx = 0;
   while (out_ptr_idx < length) {
     out_ptr[out_ptr_idx++] = (colorDepth == RGB888_BYTES)  
-      ? (float)((currBuff[pixelPtr] << 16) + (currBuff[pixelPtr + 1] << 8) + currBuff[pixelPtr + 2])
-      : (float)((currBuff[pixelPtr] << 16) + (currBuff[pixelPtr] << 8) + currBuff[pixelPtr]);  
+      ? (float)(((uint32_t)tinyMlCurrBuff[pixelPtr] << 16) + ((uint32_t)tinyMlCurrBuff[pixelPtr + 1] << 8) + tinyMlCurrBuff[pixelPtr + 2])
+      : (float)(((uint32_t)tinyMlCurrBuff[pixelPtr] << 16) + ((uint32_t)tinyMlCurrBuff[pixelPtr] << 8) + tinyMlCurrBuff[pixelPtr]);  
     pixelPtr += colorDepth;
   } 
   return 0;
 }
 
-static bool tinyMLclassify(size_t (RESIZE_DIM) {
+static bool tinyMLclassify(size_t RESIZE_DIM) {
   // convert input data to appropriate format
   bool out = false;
   uint32_t dTime = millis(); 
   // reduce size of bitmap to that required by classifier and copy to features as grayscale or RGB
   if (RESIZE_DIM != EI_CLASSIFIER_INPUT_WIDTH) {
     size_t tempSize = EI_CLASSIFIER_INPUT_WIDTH * EI_CLASSIFIER_INPUT_HEIGHT * colorDepth;
+    size_t maxAllowedSize = RESIZE_DIM * RESIZE_DIM * colorDepth;
+    if (tempSize > maxAllowedSize) {
+      LOG_ERR("TinyML resize buffer exceeds motion detection buffer size");
+      return false;
+    }
     uint8_t* tempBuff = (uint8_t*)ps_malloc(tempSize);
-    rescaleImage(currBuff, RESIZE_DIM, RESIZE_DIM, tempBuff, EI_CLASSIFIER_INPUT_WIDTH, EI_CLASSIFIER_INPUT_HEIGHT, colorDepth);
-    memcpy(currBuff, tempBuff, tempSize);
+    if (tempBuff == nullptr) {
+      LOG_ERR("Failed to allocate TinyML temp buffer");
+      return false;
+    }
+    rescaleImage(tinyMlCurrBuff, RESIZE_DIM, RESIZE_DIM, tempBuff, EI_CLASSIFIER_INPUT_WIDTH, EI_CLASSIFIER_INPUT_HEIGHT, colorDepth);
+    memcpy(tinyMlCurrBuff, tempBuff, tempSize);
     free(tempBuff);
   }
   signal_t features_signal;
@@ -444,6 +458,25 @@ static bool checkedImageBytes(size_t width, size_t height, size_t bytesPerPixel,
     if (pixels > SIZE_MAX / bytesPerPixel) return false;
     result = pixels * bytesPerPixel;
     return true;
+}
+
+// Helper function to draw debug visualization for a motion block
+static inline void drawDebugBlock(
+    uint8_t* __restrict changeMap,
+    size_t RESIZE_DIM,
+    size_t by, size_t blockEndY,
+    size_t bx, size_t blockEndX,
+    uint8_t base, uint8_t overlay)
+{
+    for (size_t y = by; y < blockEndY; ++y) {
+        size_t rowMapIdx = y * RESIZE_DIM * RGB888_BYTES;
+        for (size_t x = bx; x < blockEndX; ++x) {
+            size_t mapIdx = rowMapIdx + (x * RGB888_BYTES);
+            changeMap[mapIdx]   = base;
+            changeMap[mapIdx+1] = base;
+            changeMap[mapIdx+2] = base | overlay;
+        }
+    }
 }
 
 static MotionAnalysisResult analyzeMotionFrame(
@@ -522,9 +555,12 @@ static MotionAnalysisResult analyzeMotionFrame(
             for (size_t bx = 0; bx < RESIZE_DIM; bx += blockSize) {
                 size_t blockEndX = (bx + blockSize < RESIZE_DIM) ? (bx + blockSize) : RESIZE_DIM;
                 
+                // Pre-calculate invariant block metrics
+                const size_t pixelsInBlock = (blockEndY - by) * (blockEndX - bx);
+                if (pixelsInBlock == 0) continue;
+
                 uint32_t sad = 0; // Sum of Absolute Differences for the block
                 uint32_t currSum = 0;
-                size_t pixelsInBlock = 0;
                 
                 for (size_t y = by; y < blockEndY; ++y) {
                     const uint8_t* currRow = currBuff + y * RESIZE_DIM;
@@ -534,13 +570,10 @@ static MotionAnalysisResult analyzeMotionFrame(
                         const uint8_t prevPix = prevRow[x];
                         currSum += currPix;
 
-                        const int diff = static_cast<int>(currPix) - static_cast<int>(prevPix);
-                        sad += static_cast<uint32_t>(diff < 0 ? -diff : diff);
-                        ++pixelsInBlock;
+                        // Optimized absolute difference calculation
+                        sad += (currPix > prevPix) ? (currPix - prevPix) : (prevPix - currPix);
                     }
                 }
-                
-                if (pixelsInBlock == 0) continue;
                 
                 lux += currSum; // Add total block sum to lux
                 uint16_t currAvg = (uint16_t)(currSum / pixelsInBlock);
@@ -551,48 +584,18 @@ static MotionAnalysisResult analyzeMotionFrame(
                 if (inROI) {
                     if (isChanged) {
                         changeCount++; // Explicit conditional increment per block
-                        
                         if (isDbg) {
-                            uint8_t base = 0;
-                            uint8_t overlay = 0xFF; // Show active changed pixel as bright red color in changeMap image
-                            for (size_t y = by; y < blockEndY; ++y) {
-                                size_t rowMapIdx = y * RESIZE_DIM * RGB888_BYTES;
-                                for (size_t x = bx; x < blockEndX; ++x) {
-                                    size_t mapIdx = rowMapIdx + (x * RGB888_BYTES);
-                                    changeMap[mapIdx]   = base;
-                                    changeMap[mapIdx+1] = base;
-                                    changeMap[mapIdx+2] = base | overlay;
-                                }
-                            }
+                            drawDebugBlock(changeMap, RESIZE_DIM, by, blockEndY, bx, blockEndX, 0, 0xFF);
                         }
                     } else if (isDbg) {
-                        uint8_t base = (uint8_t)currAvg;
-                        uint8_t overlay = 0x00;
-                        for (size_t y = by; y < blockEndY; ++y) {
-                            size_t rowMapIdx = y * RESIZE_DIM * RGB888_BYTES;
-                            for (size_t x = bx; x < blockEndX; ++x) {
-                                size_t mapIdx = rowMapIdx + (x * RGB888_BYTES);
-                                changeMap[mapIdx]   = base;
-                                changeMap[mapIdx+1] = base;
-                                changeMap[mapIdx+2] = base | overlay;
-                            }
-                        }
+                        drawDebugBlock(changeMap, RESIZE_DIM, by, blockEndY, bx, blockEndX, (uint8_t)currAvg, 0x00);
                     }
                 } else if (isDbg) {
                     uint8_t mask = isChanged ? 0xFF : 0x00;
                     uint8_t not_mask = ~mask;
                     uint8_t base = (uint8_t)(currAvg & not_mask);
                     uint8_t overlay = 80 & mask; // Show inactive changed pixel as dark red color in changeMap image
-                    
-                    for (size_t y = by; y < blockEndY; ++y) {
-                        size_t rowMapIdx = y * RESIZE_DIM * RGB888_BYTES;
-                        for (size_t x = bx; x < blockEndX; ++x) {
-                            size_t mapIdx = rowMapIdx + (x * RGB888_BYTES);
-                            changeMap[mapIdx]   = base;
-                            changeMap[mapIdx+1] = base;
-                            changeMap[mapIdx+2] = base | overlay;
-                        }
-                    }
+                    drawDebugBlock(changeMap, RESIZE_DIM, by, blockEndY, bx, blockEndX, base, overlay);
                 }
             }
         }
@@ -605,9 +608,12 @@ static MotionAnalysisResult analyzeMotionFrame(
             for (size_t bx = 0; bx < RESIZE_DIM; bx += blockSize) {
                 size_t blockEndX = (bx + blockSize < RESIZE_DIM) ? (bx + blockSize) : RESIZE_DIM;
                 
+                // Pre-calculate invariant block metrics
+                const size_t pixelsInBlock = (blockEndY - by) * (blockEndX - bx);
+                if (pixelsInBlock == 0) continue;
+
                 uint32_t sad = 0; // Sum of Absolute Differences for the block
                 uint32_t blockCurrRgbSum = 0;
-                size_t pixelsInBlock = 0;
                 
                 for (size_t y = by; y < blockEndY; ++y) {
                     const uint8_t* currRow = currBuff + y * RESIZE_DIM * RGB888_BYTES;
@@ -623,13 +629,10 @@ static MotionAnalysisResult analyzeMotionFrame(
 
                         blockCurrRgbSum += currSum;
 
-                        const int diff = static_cast<int>(currPix) - static_cast<int>(prevPix);
-                        sad += static_cast<uint32_t>(diff < 0 ? -diff : diff);
-                        ++pixelsInBlock;
+                        // Optimized absolute difference calculation
+                        sad += (currPix > prevPix) ? (currPix - prevPix) : (prevPix - currPix);
                     }
                 }
-                
-                if (pixelsInBlock == 0) continue;
                 
                 lux += (blockCurrRgbSum * 21846U) >> 16; // Add scaled total block sum to lux
                 uint16_t currAvg = (uint16_t)(((blockCurrRgbSum / pixelsInBlock) * 21846U) >> 16);
@@ -640,48 +643,18 @@ static MotionAnalysisResult analyzeMotionFrame(
                 if (inROI) {
                     if (isChanged) {
                         changeCount++; // Explicit conditional increment per block
-                        
                         if (isDbg) {
-                            uint8_t base = 0;
-                            uint8_t overlay = 0xFF; // Show active changed pixel as bright red color in changeMap image
-                            for (size_t y = by; y < blockEndY; ++y) {
-                                size_t rowMapIdx = y * RESIZE_DIM * RGB888_BYTES;
-                                for (size_t x = bx; x < blockEndX; ++x) {
-                                    size_t mapIdx = rowMapIdx + (x * RGB888_BYTES);
-                                    changeMap[mapIdx]   = base;
-                                    changeMap[mapIdx+1] = base;
-                                    changeMap[mapIdx+2] = base | overlay;
-                                }
-                            }
+                            drawDebugBlock(changeMap, RESIZE_DIM, by, blockEndY, bx, blockEndX, 0, 0xFF);
                         }
                     } else if (isDbg) {
-                        uint8_t base = (uint8_t)currAvg;
-                        uint8_t overlay = 0x00;
-                        for (size_t y = by; y < blockEndY; ++y) {
-                            size_t rowMapIdx = y * RESIZE_DIM * RGB888_BYTES;
-                            for (size_t x = bx; x < blockEndX; ++x) {
-                                size_t mapIdx = rowMapIdx + (x * RGB888_BYTES);
-                                changeMap[mapIdx]   = base;
-                                changeMap[mapIdx+1] = base;
-                                changeMap[mapIdx+2] = base | overlay;
-                            }
-                        }
+                        drawDebugBlock(changeMap, RESIZE_DIM, by, blockEndY, bx, blockEndX, (uint8_t)currAvg, 0x00);
                     }
                 } else if (isDbg) {
                     uint8_t mask = isChanged ? 0xFF : 0x00;
                     uint8_t not_mask = ~mask;
                     uint8_t base = (uint8_t)(currAvg & not_mask);
                     uint8_t overlay = 80 & mask; // Show inactive changed pixel as dark red color in changeMap image
-                    
-                    for (size_t y = by; y < blockEndY; ++y) {
-                        size_t rowMapIdx = y * RESIZE_DIM * RGB888_BYTES;
-                        for (size_t x = bx; x < blockEndX; ++x) {
-                            size_t mapIdx = rowMapIdx + (x * RGB888_BYTES);
-                            changeMap[mapIdx]   = base;
-                            changeMap[mapIdx+1] = base;
-                            changeMap[mapIdx+2] = base | overlay;
-                        }
-                    }
+                    drawDebugBlock(changeMap, RESIZE_DIM, by, blockEndY, bx, blockEndX, base, overlay);
                 }
             }
         }
@@ -738,199 +711,199 @@ static MotionAnalysisResult analyzeMotionFrame(
     return res; // Return populated analysis result
 }
 
+// Unified state structure for checkMotion to reduce register pressure and improve cache locality.
+// Fields are ordered by size (4-byte, 2-byte, 1-byte) and then by first access order.
+struct MotionCheckState { 
+    // 4-byte fields (ordered by first access) 
+    size_t RESIZE_DIM;           // Stores the target width and height for the resized motion detection bitmap.
+    uint32_t motionCnt;          // Counts the number of consecutive frames that contain detected motion.
+    int sampleWidth;             // Stores the width of the downsampled image before the final resize operation.
+    int sampleHeight;            // Stores the height of the downsampled image before the final resize operation.
+    uint8_t* rgbBuf;             // Points to the memory buffer that holds the initial decoded RGB image.
+    uint8_t* currBuff;           // Points to the memory buffer that holds the current resized frame for comparison.
+    uint8_t* prevBuff;           // Points to the memory buffer that holds the previous resized frame for comparison.
+    uint8_t* changeMap;          // Points to the memory buffer that holds the visual debug map of changed pixels.
+#if INCLUDE_NEW_JPG 
+    uint8_t* jpgBuf;             // Points to the workspace memory buffer for the JPEG encoder.
+    esp_jpeg_stream jpegHandle;  // Stores the handle and state data for the ESP32 JPEG stream.
+#endif 
+
+    // 2-byte fields (ordered by first access) 
+    uint16_t reducer;            // Stores the frame reduction factor from the camera configuration.
+
+    // 1-byte fields (ordered by first access) 
+    bool isInitialized;          // Indicates if the state structure and memory buffers are fully allocated.
+    uint8_t fsizePtrPrev;        // Stores the index of the previous camera frame size to detect resolution changes.
+    uint8_t scaling;             // Stores the hardware scaling factor applied by the camera sensor.
+    uint8_t downsize;            // Stores the total downsampling factor applied to the camera image.
+    uint8_t lastColorDepth;      // Stores the color depth of the previously processed frame.
+    bool lastDbgMotion;          // Stores the state of the motion debug flag from the previous frame.
+    bool previousFrameValid;     // Indicates if the previous frame buffer contains valid data for comparison.
+};
+
 // Evaluates motion status and light level by comparing current camera frame against previous state.
 bool checkMotion(camera_fb_t* fb, bool motionStatus, bool lightLevelOnly) {
     // check difference between current and previous image (subtract background)
     // convert image from JPEG to downscaled RGB888 or 8 bit grayscale bitmap
-    static size_t RESIZE_DIM = 96;  // dimensions of resized motion bitmap
-    static bool isInitialized = false; // Guards one-time initialization
-    if (!isInitialized) {
-        if (ESP.getPsramSize() < 3 * ONEMEG) RESIZE_DIM = 64; // otherwise insufficient PSRAM (issue #706)
-        isInitialized = true;
+    static MotionCheckState state; // Zero-initialized by default
+    
+    if (!state.isInitialized) {
+        state.RESIZE_DIM = 96;
+        state.fsizePtrPrev = 255;
+        if (ESP.getPsramSize() < 3 * ONEMEG) state.RESIZE_DIM = 64; // otherwise insufficient PSRAM (issue #706)
+        
+        // Pre-allocate debug buffers to prevent PSRAM fragmentation (pooling)
+        constexpr size_t MAX_RESIZE_DIM = 96;
+        constexpr size_t MAX_CHANGE_MAP_SIZE = MAX_RESIZE_DIM * MAX_RESIZE_DIM * RGB888_BYTES; // 27,648 bytes
+        
+        state.changeMap = (uint8_t*)ps_malloc(MAX_CHANGE_MAP_SIZE);
+        if (!state.changeMap) {
+            LOG_ERR("Failed to pre-allocate changeMap pool");
+        }
+
+#if INCLUDE_NEW_JPG
+        state.jpgBuf = (uint8_t*)ps_malloc(32 * 1024);
+        if (!state.jpgBuf) {
+            LOG_ERR("Failed to pre-allocate jpgBuf pool");
+        }
+#endif
+        if (motionJpeg == nullptr) {
+            motionJpeg = (uint8_t*)ps_malloc(32 * 1024);
+            if (!motionJpeg) {
+                LOG_ERR("Failed to pre-allocate motionJpeg pool");
+            }
+        }
+        
+        state.isInitialized = true;
     }
     
-    size_t RESIZE_DIM_SQ = RESIZE_DIM * RESIZE_DIM; // pixels in bitmap
+    size_t RESIZE_DIM_SQ = state.RESIZE_DIM * state.RESIZE_DIM; // pixels in bitmap
     if (fsizePtr > FRAMESIZE_SXGA) return false; // Abort if frame size index is invalid
     
     uint32_t dTime = millis(); // Start timing for performance logging
-    static uint32_t motionCnt = 0; // Consecutive frames with detected motion
-    static uint8_t fsizePtrPrev = 255; // Tracks previous frame size to detect resolution changes
-    static uint8_t scaling = 0; // JPEG scaling factor
-    static uint8_t downsize = 0; // Combined downscaling divisor
-    static uint16_t reducer = 0; // JPEG subsampling rate
-    static int sampleWidth = 0; // Width of decoded sample
-    static int sampleHeight = 0; // Height of decoded sample
     
-    static uint8_t* rgbBuf = nullptr; // Persistent buffer for decoded RGB data
-    if (rgbBuf == nullptr) {
-        rgbBuf = (uint8_t*)heap_caps_aligned_calloc(
+    if (state.rgbBuf == nullptr) {
+        state.rgbBuf = (uint8_t*)heap_caps_aligned_calloc(
             16, 1, 
             frameData[FRAMESIZE_SXGA].frameWidth * frameData[FRAMESIZE_SXGA].frameHeight * RGB888_BYTES / 8, 
             MALLOC_CAP_SPIRAM 
         );
-        if (rgbBuf == nullptr) {
+        if (state.rgbBuf == nullptr) {
             LOG_ERR("Failed to allocate rgbBuf");
             return motionStatus; 
         }
     }
     
-#if INCLUDE_NEW_JPG
-    static struct esp_jpeg_stream jpegHandle = {0}; 
-    static uint8_t* jpgBuf = nullptr; 
-#endif  
-
     // calculate parameters for sample size when resolution changes
-    if (fsizePtr != fsizePtrPrev) {
-        fsizePtrPrev = fsizePtr;
-        scaling = frameData[fsizePtr].scaleFactor; 
-        reducer = frameData[fsizePtr].sampleRate; 
-        downsize = (1 << scaling) * reducer; 
-        sampleWidth = frameData[fsizePtr].frameWidth / downsize; 
-        sampleHeight = frameData[fsizePtr].frameHeight / downsize; 
+    if (fsizePtr != state.fsizePtrPrev) {
+        state.fsizePtrPrev = fsizePtr;
+        state.scaling = frameData[fsizePtr].scaleFactor; 
+        state.reducer = frameData[fsizePtr].sampleRate; 
+        state.downsize = (1 << state.scaling) * state.reducer; 
+        state.sampleWidth = frameData[fsizePtr].frameWidth / state.downsize; 
+        state.sampleHeight = frameData[fsizePtr].frameHeight / state.downsize; 
         
 #if INCLUDE_NEW_JPG
-        jpg2rgbClose(&jpegHandle); 
-        jpgReduce(fb->width, fb->height, downsize, &sampleWidth, &sampleHeight); 
-        if (!jpg2rgbOpen(&jpegHandle, sampleWidth, sampleHeight)) return motionStatus; 
+        jpg2rgbClose(&state.jpegHandle); 
+        jpgReduce(fb->width, fb->height, state.downsize, &state.sampleWidth, &state.sampleHeight); 
+        if (!jpg2rgbOpen(&state.jpegHandle, state.sampleWidth, state.sampleHeight)) return motionStatus; 
 #endif
     }
 
 #if INCLUDE_NEW_JPG
-    if (!jpg2rgb(&jpegHandle, fb->buf, fb->len, rgbBuf)) {
+    if (!jpg2rgb(&state.jpegHandle, fb->buf, fb->len, state.rgbBuf)) {
         return motionStatus; 
     }
 #else
-    if (!jpg2rgb((uint8_t*)fb->buf, fb->len, rgbBuf, scaling)) {
+    if (!jpg2rgb((uint8_t*)fb->buf, fb->len, state.rgbBuf, state.scaling)) {
         return motionStatus; 
     }
 #endif
 
 #if ESP_ARDUINO_VERSION >= ESP_ARDUINO_VERSION_VAL(3, 3, 0)
     if (colorDepth == GRAYSCALE_BYTES) {
-        rgbToGray(rgbBuf, sampleWidth, sampleHeight); 
+        rgbToGray(state.rgbBuf, state.sampleWidth, state.sampleHeight); 
     }
 #endif
     LOG_VRB("JPEG to rescaled %s bitmap conversion %u bytes in %lums", 
             colorDepth == RGB888_BYTES ? "color" : "grayscale", 
-            (unsigned)(sampleWidth * sampleHeight * colorDepth), 
+            (unsigned)(state.sampleWidth * state.sampleHeight * colorDepth), 
             (unsigned long)(millis() - dTime)); 
 #if INCLUDE_DRONE
     // perform optical flow processing in camDrone.cpp
     if (fsizePtr == 3 || fsizePtr == 17 || fsizePtr == 22) {
       LOG_WRN("Frame type %s is invalid for drone analysis", frameData[fsizePtr].frameSizeStr);
-    } else opticalFlow(rgbBuf, sampleWidth, sampleHeight);
+    } else opticalFlow(state.rgbBuf, state.sampleWidth, state.sampleHeight);
 #endif  
   
     // allocate buffer space on heap
-    static uint8_t* currBuff = nullptr; 
-    static uint8_t* prevBuff = nullptr; 
-    static uint8_t* changeMap = nullptr; 
-    static uint8_t lastColorDepth = 0; 
-    static bool lastDbgMotion = false; 
-    static bool previousFrameValid = false;
-    
     size_t currBuffSize = 0;
     size_t changeMapSize = 0;
-    if (!checkedImageBytes(RESIZE_DIM, RESIZE_DIM, colorDepth, currBuffSize) ||
-        !checkedImageBytes(RESIZE_DIM, RESIZE_DIM, RGB888_BYTES, changeMapSize)) {
+    if (!checkedImageBytes(state.RESIZE_DIM, state.RESIZE_DIM, colorDepth, currBuffSize) ||
+        !checkedImageBytes(state.RESIZE_DIM, state.RESIZE_DIM, RGB888_BYTES, changeMapSize)) {
         LOG_ERR("motionDetect: image dimensions are too large");
         return motionStatus;
     }
     
-    if (dbgMotion && !lastDbgMotion) {
-        if (changeMap == nullptr) {
-            changeMap = (uint8_t*)ps_malloc(changeMapSize);
-            if (!changeMap) {
-                LOG_ERR("Failed to allocate changeMap");
-            }
-        }
-#if INCLUDE_NEW_JPG
-        if (changeMap != nullptr && jpgBuf == nullptr) {
-            size_t jpgBufSize = (changeMapSize > (32 * 1024)) ? changeMapSize : (32 * 1024);
-            jpgBuf = (uint8_t*)ps_malloc(jpgBufSize); 
-            if (!jpgBuf) {
-                LOG_ERR("Failed to allocate jpgBuf");
-                if (changeMap) { free(changeMap); changeMap = nullptr; } 
-                lastDbgMotion = dbgMotion; 
-                return motionStatus;
-            }
-        }
-#endif
-        if (changeMap != nullptr && motionJpeg == nullptr) {
-            motionJpeg = (uint8_t*)ps_malloc(32 * 1024); 
-            if (motionJpeg == nullptr) {
-                LOG_ERR("Failed to allocate motionJpeg");
-            }
-        }
-    } else if (!dbgMotion && lastDbgMotion) {
-        if (changeMap) {
-            free(changeMap);
-            changeMap = nullptr;
-        }
-#if INCLUDE_NEW_JPG
-        if (jpgBuf) {
-            free(jpgBuf);
-            jpgBuf = nullptr;
-        }
-#endif
-        if (motionJpeg) {
-            free(motionJpeg);
-            motionJpeg = nullptr;
-        }
-        motionJpegLen = 0; 
+    // Buffers are pre-allocated during initialization to prevent PSRAM fragmentation (pooling).
+    // No dynamic allocation or deallocation is performed here.
+    
+    // Reset motionJpegLen when debug motion is disabled to ensure fresh encoding next time
+    if (!dbgMotion) {
+        motionJpegLen = 0;
     }
-    lastDbgMotion = dbgMotion; 
+    state.lastDbgMotion = dbgMotion; 
 
-    bool depthChanged = (colorDepth != lastColorDepth); 
-    bool reallocNeeded = (currBuff == nullptr || depthChanged); 
+    bool depthChanged = (colorDepth != state.lastColorDepth); 
+    bool reallocNeeded = (state.currBuff == nullptr || depthChanged); 
     
     if (reallocNeeded) {
-        if (currBuff) free(currBuff); 
-        if (prevBuff) free(prevBuff); 
-        currBuff = nullptr;
-        prevBuff = nullptr;
+        if (state.currBuff) free(state.currBuff); 
+        if (state.prevBuff) free(state.prevBuff); 
+        state.currBuff = nullptr;
+        state.prevBuff = nullptr;
         
-        currBuff = (uint8_t*)ps_malloc(currBuffSize); 
-        if (!currBuff) {
+        state.currBuff = (uint8_t*)ps_malloc(currBuffSize); 
+        if (!state.currBuff) {
             LOG_ERR("Failed to allocate currBuff");
             return motionStatus; 
         }
         
-        prevBuff = (uint8_t*)ps_malloc(currBuffSize); 
-        if (!prevBuff) {
+        state.prevBuff = (uint8_t*)ps_malloc(currBuffSize); 
+        if (!state.prevBuff) {
             LOG_ERR("Failed to allocate prevBuff");
-            free(currBuff); 
-            currBuff = nullptr;
+            free(state.currBuff); 
+            state.currBuff = nullptr;
             return motionStatus;
         }
         
-        lastColorDepth = colorDepth; 
+        state.lastColorDepth = colorDepth; 
     }
 
     dTime = millis(); 
-    rescaleImage(rgbBuf, sampleWidth, sampleHeight, currBuff, RESIZE_DIM, RESIZE_DIM, colorDepth);
+    rescaleImage(state.rgbBuf, state.sampleWidth, state.sampleHeight, state.currBuff, state.RESIZE_DIM, state.RESIZE_DIM, colorDepth);
     LOG_VRB("Bitmap rescale to %u bytes in %lums", 
             (unsigned)currBuffSize, 
             (unsigned long)(millis() - dTime));
-    if (!previousFrameValid || depthChanged) {
-        memcpy(prevBuff, currBuff, currBuffSize);
-        previousFrameValid = true;
+    if (!state.previousFrameValid || depthChanged) {
+        memcpy(state.prevBuff, state.currBuff, currBuffSize);
+        state.previousFrameValid = true;
     }
 
     dTime = millis(); 
     
     MotionAnalysisResult analysis = analyzeMotionFrame(
-        currBuff, prevBuff, currBuffSize, colorDepth, 
-        RESIZE_DIM, RESIZE_DIM_SQ, changeMap
+        state.currBuff, state.prevBuff, currBuffSize, colorDepth, 
+        state.RESIZE_DIM, RESIZE_DIM_SQ, state.changeMap
 #if INCLUDE_NEW_JPG
-        , jpgBuf
+        , state.jpgBuf
 #endif
     ); 
 
     lightLevel = analysis.lightLevel; // light value as a %
     nightTime = isNight(nightSwitch); 
     
-    std::swap(currBuff, prevBuff); // save image for next comparison
+    std::swap(state.currBuff, state.prevBuff); // save image for next comparison
     LOG_VRB("Detected %u changes, threshold %u, light level %u, in %lums", 
             (unsigned)analysis.changeCount, 
             (unsigned)analysis.moveThreshold, 
@@ -945,23 +918,24 @@ bool checkMotion(camera_fb_t* fb, bool motionStatus, bool lightLevelOnly) {
         dTime = millis(); 
         if (!nightTime && analysis.changeCount > analysis.moveThreshold) {
             LOG_VRB("### Change detected");
-            motionCnt++; // number of consecutive changes
+            state.motionCnt++; // number of consecutive changes
             // need minimum sequence of changes to signal valid movement
-            if (!motionStatus && motionCnt >= detectMotionFrames) {
+            if (!motionStatus && state.motionCnt >= detectMotionFrames) {
                 LOG_VRB("***** Motion - START");
                 motionStatus = true; // motion started
 #if INCLUDE_TINYML
                 // pass image to TinyML for classification
                 if (mlUse) {
-                    if (!tinyMLclassify(RESIZE_DIM)) {
-                        motionCnt = 0; // not classified, so cancel motion
+                    tinyMlCurrBuff = state.currBuff; // Resolve shadowing: point TinyML buffer to active frame
+                    if (!tinyMLclassify(state.RESIZE_DIM)) {
+                        state.motionCnt = 0; // not classified, so cancel motion
                         motionStatus = false; 
                     }
                 }
 #endif
                 dTime = millis(); 
 #if INCLUDE_MQTT
-                if (mqtt_active && motionCnt) {
+                if (mqtt_active && state.motionCnt) {
                     snprintf(jsonBuff, JSON_BUFF_LEN, "{\"MOTION\":\"ON\",\"TIME\":\"%s\"}", esp_log_system_timestamp()); 
                     mqttPublish(jsonBuff); 
                     mqttPublishPath("motion", "on"); 
@@ -972,10 +946,10 @@ bool checkMotion(camera_fb_t* fb, bool motionStatus, bool lightLevelOnly) {
 #endif
             } 
         } else {
-            motionCnt = 0; 
+            state.motionCnt = 0; 
         }
   
-        if (motionStatus && !motionCnt) {
+        if (motionStatus && !state.motionCnt) {
             // insufficient change or motion not classified
             LOG_VRB("***** Motion - STOP");
             motionStatus = false; // motion stopped
@@ -989,7 +963,7 @@ bool checkMotion(camera_fb_t* fb, bool motionStatus, bool lightLevelOnly) {
         } 
         
         if (motionStatus) {
-            LOG_VRB("*** Motion - ongoing %lu frames", (unsigned long)motionCnt);
+            LOG_VRB("*** Motion - ongoing %lu frames", (unsigned long)state.motionCnt);
         }
     }
   
@@ -1009,10 +983,17 @@ bool checkMotion(camera_fb_t* fb, bool motionStatus, bool lightLevelOnly) {
 
 static void jpgReduce(int inWidth, int inHeight, uint8_t downsize, int* outWidth, int* outHeight) {
   // downsize then round width and height up to the nearest multiple of 8 while preserving the aspect ratio
+  if (downsize == 0 || inWidth <= 0 || inHeight <= 0) {
+    if (outWidth) *outWidth = 0;
+    if (outHeight) *outHeight = 0;
+    return;
+  }
   uint8_t roundTo8 = 8; // new width and height must be multiples of 8
   // Calculate the original aspect ratio 
   inWidth /= downsize;
   inHeight /= downsize;
+  if (inHeight == 0) inHeight = 1; // Prevent division by zero if downsize exceeds image dimensions
+  if (inWidth == 0) inWidth = 1;
   float aspectRatio = (float)(inWidth) / inHeight;
 
   auto roundUpToMultiple = [](int n, int m) {
@@ -1102,22 +1083,43 @@ static bool jpg2rgb(esp_jpeg_stream_handle_t jpegHandle, uint8_t* inputBuf, int 
 }
 
 static bool jpg2rgbClose(esp_jpeg_stream_handle_t jpegHandle) {
-   // remove old stream handles when resolution changes
+  // remove old stream handles when resolution changes and nullify pointers to prevent double-free
+  if (jpegHandle == nullptr) return false;
   jpeg_error_t ret = jpeg_dec_close(jpegHandle->jpeg_dec);
-  if (jpegHandle->jpeg_io) free(jpegHandle->jpeg_io);
-  if (jpegHandle->out_info) free(jpegHandle->out_info);
+  if (jpegHandle->jpeg_io) {
+    free(jpegHandle->jpeg_io);
+    jpegHandle->jpeg_io = nullptr;
+  }
+  if (jpegHandle->out_info) {
+    free(jpegHandle->out_info);
+    jpegHandle->out_info = nullptr;
+  }
+  jpegHandle->jpeg_dec = NULL;
   return ret == JPEG_ERR_OK;
 }
 
 static size_t rgb2jpg(uint8_t* rgb888, int width, int height, int qual, uint8_t* outputBuf) {
-  // encode rgb888 to jpeg
+  // encode rgb888 to jpeg, reinitialize if dimension or quality changes to prevent state corruption
   static bool firstCall = true;
   static jpeg_enc_handle_t jpeg_enc = NULL;
-  static int bufLen = width * height * RGB888_BYTES;
+  static int lastWidth = 0;
+  static int lastHeight = 0;
+  static int lastQual = 0;
+  static int bufLen = 0;
   jpeg_error_t ret = JPEG_ERR_OK;
 
-  if (firstCall) {
+  int currentBufLen = width * height * RGB888_BYTES;
+  if (firstCall || lastWidth != width || lastHeight != height || lastQual != qual || bufLen != currentBufLen) {
+    if (jpeg_enc != NULL) {
+      jpeg_enc_close(jpeg_enc);
+      jpeg_enc = NULL;
+    }
     firstCall = false;
+    lastWidth = width;
+    lastHeight = height;
+    lastQual = qual;
+    bufLen = currentBufLen;
+
     // configure encoder
     jpeg_enc_config_t jpeg_enc_cfg = DEFAULT_JPEG_ENC_CONFIG();
     jpeg_enc_cfg.width = width;
@@ -1133,7 +1135,7 @@ static size_t rgb2jpg(uint8_t* rgb888, int width, int height, int qual, uint8_t*
     // open encoder
     ret = jpeg_enc_open(&jpeg_enc_cfg, &jpeg_enc);
     if (ret != JPEG_ERR_OK) {
-      LOG_ERR("Failed to open decoder: %d", ret);
+      LOG_ERR("Failed to open encoder: %d", ret);
       return 0;
     }
   }
@@ -1143,7 +1145,6 @@ static size_t rgb2jpg(uint8_t* rgb888, int width, int height, int qual, uint8_t*
   ret = jpeg_enc_process(jpeg_enc, rgb888, bufLen, outputBuf, bufLen, &jpgLen);
   if (ret != JPEG_ERR_OK) LOG_ERR("Failed to encode: %d", ret);
 
-  //jpeg_enc_close(jpeg_enc); // keep open
   return (size_t)jpgLen;
 }
 
@@ -1254,4 +1255,3 @@ static bool jpg2rgb(const uint8_t* src, size_t src_len, uint8_t* out, uint8_t sc
 bool isNight(uint8_t nightSwitch) {return false;}
 
 #endif // AUXILIARY
-
