@@ -439,7 +439,7 @@ static bool closeAvi() {
 #if INCLUDE_TELEM
     stopTelemetry(aviFileName);
 #endif
-    if (dashCamOn) forceRecord = true; // restart continuous recording
+  if (dashCamOn) forceRecord = true; // restart continuous recording
     else {
       // AVI stats
       LOG_INF("******** AVI recording stats ********");
@@ -496,36 +496,47 @@ static bool closeAvi() {
   return (vidDurationSecs >= minSeconds) ? true : false;
 }
 
+// State structure for processFrame to reduce active registers and optimize cache.
+// Fields are grouped by size and ordered by first access to optimize hardware prefetcher.
+struct MotionCheckState {
+  // 4-byte fields (ordered by first access)
+  uint32_t lastRecoveryTime;    // First access: recovery check
+  uint32_t recoveryAttempts;    // Second access: recovery check
+  uint32_t lastFrameRefWarning; // Third access: frame retention check
+  uint32_t lastStallLogTime;    // Fourth access: stream stall check
+  int32_t  lastStalledStream;   // Fifth access: stream stall check
+  
+  // 1-byte fields (ordered by first access)
+  bool     haveMotion;          // Sixth access: motion state
+};
+
 static bool processFrame() {
-  // get camera frame
-  static bool haveMotion = false;
+  // Initialize state structure to match original static variable defaults.
+  static MotionCheckState state = {0, 0, 0, 0, -1, false};
+  
   bool res = true;
   uint32_t dTime = millis();
 
   // Use time-based recovery to prevent Task Watchdog Timer (TWDT) resets.
-  static uint32_t lastRecoveryTime = 0;
-  static uint32_t recoveryAttempts = 0;
   constexpr uint32_t RECOVERY_INTERVAL_MS = 2000; // Wait 2000 milliseconds between recovery attempts.
   constexpr uint32_t MAX_RECOVERY_ATTEMPTS = 10;  // Stop recovery after 10 consecutive attempts.
 
   // Configurable rate limiting parameters for stall warnings.
   // Adjust STALL_LOG_INTERVAL_MS to change the minimum time between warnings.
   constexpr uint32_t STALL_LOG_INTERVAL_MS = 5000; 
-  static uint32_t lastStallLogTime = 0;
-  static int lastStalledStream = -1;
 
   camera_fb_t* fb = esp_camera_fb_get();
   if (fb == NULL) {
     uint32_t currentTime = millis();
 
     // Limit recovery attempts to a specific time interval to prevent processor starvation.
-    if (currentTime - lastRecoveryTime >= RECOVERY_INTERVAL_MS) {
-      lastRecoveryTime = currentTime;
-      recoveryAttempts++;
+    if (currentTime - state.lastRecoveryTime >= RECOVERY_INTERVAL_MS) {
+      state.lastRecoveryTime = currentTime;
+      state.recoveryAttempts++;
 
-      if (recoveryAttempts <= MAX_RECOVERY_ATTEMPTS) {
+      if (state.recoveryAttempts <= MAX_RECOVERY_ATTEMPTS) {
         LOG_WRN("Camera fb_get returned NULL - attempting sensor recovery (attempt %u/%u)", 
-                (unsigned int)recoveryAttempts, (unsigned int)MAX_RECOVERY_ATTEMPTS);
+                (unsigned int)state.recoveryAttempts, (unsigned int)MAX_RECOVERY_ATTEMPTS);
         
         sensor_t* s = esp_camera_sensor_get();
         if (s != NULL && s->reset != NULL) {
@@ -547,7 +558,7 @@ static bool processFrame() {
       } else {
         // Display an error log after maximum consecutive attempts.
         LOG_ERR("Camera fb_get failed %u times. Recovery limit reached. System requires hard reset.", 
-                (unsigned int)recoveryAttempts);
+                (unsigned int)state.recoveryAttempts);
       }
     }
 
@@ -557,8 +568,8 @@ static bool processFrame() {
   }
   
   // Reset recovery counters when a valid frame is received.
-  recoveryAttempts = 0;
-  lastRecoveryTime = 0;
+  state.recoveryAttempts = 0;
+  state.lastRecoveryTime = 0;
 
   if (fb->len == 0 || fb->len > maxFrameBuffSize) { // Replaced implicit boolean conversion with explicit zero check.
     LOG_WRN("Invalid camera frame length: %u (max: %u)", (unsigned int)fb->len, (unsigned int)maxFrameBuffSize);
@@ -566,10 +577,9 @@ static bool processFrame() {
     return false;
   }
 
-  static uint32_t lastFrameRefWarning = 0;
   const bool frameRetained = retainCapturedFrame(fb);
-  if (!frameRetained && millis() - lastFrameRefWarning >= 5000) {
-    lastFrameRefWarning = millis();
+  if (!frameRetained && millis() - state.lastFrameRefWarning >= 5000) {
+    state.lastFrameRefWarning = millis();
     LOG_WRN("No shared-frame reference available; skipping live stream publication");
   }
   
@@ -580,9 +590,9 @@ static bool processFrame() {
       // The motion debug stream uses motionJpeg rather than the camera JPEG.
       if (frameSemaphore[i] != NULL && xSemaphoreGive(frameSemaphore[i]) != pdPASS) {
         uint32_t currentTime = millis();
-        if ((currentTime - lastStallLogTime >= STALL_LOG_INTERVAL_MS) || (lastStalledStream != i)) {
-          lastStallLogTime = currentTime;
-          lastStalledStream = i;
+        if ((currentTime - state.lastStallLogTime >= STALL_LOG_INTERVAL_MS) || (state.lastStalledStream != i)) {
+          state.lastStallLogTime = currentTime;
+          state.lastStalledStream = i;
           LOG_VRB("Stream %d consumer stalled (semaphore full)", i);
         }
       }
@@ -597,11 +607,11 @@ static bool processFrame() {
     }
   }
 
-  // determine if time to check for motion change
-  uint8_t reasonMask = 0; // bitmask to capture multiple trigger sources.
-  bool prevMotion = haveMotion;
+  // Determine if it is time to check for motion change.
+  uint8_t reasonMask = 0; // Bitmask to capture multiple trigger sources.
+  bool prevMotion = state.haveMotion;
   
-  // determine if time to check for motion change
+  // Determine if it is time to check for motion change.
   bool shouldMonitor = doRecording ? isCapturing.load(std::memory_order_relaxed) : !dbgMotion;
   
   if (doMonitor(shouldMonitor)) {
@@ -609,7 +619,7 @@ static bool processFrame() {
       reasonMask |= 1; // Use bitwise OR to accumulate camera motion trigger.
     }
     if (!useMotion) {
-      checkMotion(fb, false, true); // calculate light level only
+      checkMotion(fb, false, true); // Calculate light level only.
     }
 #if INCLUDE_PERIPH
     if (pirUse && getPIRval()) {
@@ -621,38 +631,38 @@ static bool processFrame() {
       reasonMask |= 4; // Use bitwise OR to accumulate accelerometer motion trigger.
     }
 #endif
-    haveMotion = (reasonMask != 0); // Simplified boolean assignment using explicit non-zero comparison.
+    state.haveMotion = (reasonMask != 0); // Simplified boolean assignment using explicit non-zero comparison.
   }
 
-  // process motion status
-  if (haveMotion && !prevMotion) {
-    // start of movement detection
+  // Process motion status.
+  if (state.haveMotion && !prevMotion) {
+    // Start of movement detection.
 #if INCLUDE_PERIPH
-    buzzerAlert(true); // sound buzzer if enabled
+    buzzerAlert(true); // Sound buzzer if enabled.
     if (lampAuto && nightTime) {
-      setLamp(lampLevel);  // turn on lamp if requested
+      setLamp(lampLevel);  // Turn on lamp if requested.
     }
 #endif
   }
   
-  if (!haveMotion) {
+  if (!state.haveMotion) {
 #if INCLUDE_PERIPH
     if (lampAuto) {
-      setLamp(0); // turn off lamp
+      setLamp(0); // Turn off lamp.
     }
-    buzzerAlert(false); // turn off buzzer if still on
+    buzzerAlert(false); // Turn off buzzer if still on.
 #endif
   }
 
-  // recording status
+  // Recording status.
   bool prevCapture = isCapturing.load(std::memory_order_relaxed);
-  bool isCapturingNow = haveMotion || forceRecord;
+  bool isCapturingNow = state.haveMotion || forceRecord;
   isCapturing.store(isCapturingNow, std::memory_order_relaxed);
   
   if (isCapturingNow && !prevCapture) {
-    // new movement has occurred or record button pressed, start recording
-    stopPlaying("New recording started"); // terminate any playback
-    stopPlayback.store(true, std::memory_order_relaxed); // stop any subsequent playback
+    // New movement has occurred or record button pressed, start recording.
+    stopPlaying("New recording started"); // Terminate any playback.
+    stopPlayback.store(true, std::memory_order_relaxed); // Stop any subsequent playback.
     
     if (!dashCamOn) {
       // Updated logging to evaluate bitmask flags and display all active trigger sources.
@@ -675,13 +685,13 @@ static bool processFrame() {
   }
 
   if (isCapturingNow) {
-    // capture is ongoing
+    // Capture is ongoing.
     if (!dashCamOn) showProgress();
     if (frameCnt < frameLimit) {
       dTimeTot += (millis() - dTime);
       saveFrame(fb);
       if (frameCnt >= frameLimit) {
-        // stop saving frames for this avi as limit reached
+        // Stop saving frames for this AVI as limit reached.
         isCapturing.store(false, std::memory_order_relaxed);
         isCapturingNow = false;
         if (!dashCamOn) {
@@ -692,18 +702,19 @@ static bool processFrame() {
     }
 #if INCLUDE_PERIPH
     if (buzzerUse && FPS > 0 && frameCnt >= (static_cast<uint32_t>(buzzerDuration) * static_cast<uint32_t>(FPS))) {
-      buzzerAlert(false); // turn off after given period
+      buzzerAlert(false); // Turn off after given period.
     }
 #endif
   }
 
   if (frameRetained) releaseCapturedFrame(fb);
   else esp_camera_fb_return(fb);
+  
   if (!isCapturingNow && prevCapture) {
-    // finish recording (normal or forced)
+    // Finish recording (normal or forced).
     closeAvi();
     wsAsyncSendJson("ustatus", "\"showRecord\":0");
-    stopPlayback.store(false, std::memory_order_relaxed); // allow for playbacks
+    stopPlayback.store(false, std::memory_order_relaxed); // Allow for playbacks.
   }
   return res;
 }
