@@ -758,6 +758,8 @@ static void setupGNSS() {} // dummy
 
 /************************ remote peripherals ************************/
 
+#if INCLUDE_UART 
+
 static void uartSend(const char cmd, int controlVal, bool cmdOnly) {
 #if INCLUDE_UART
   if (useUart) {
@@ -784,6 +786,8 @@ void auxPeriphResponse(const char cmd, int controlVal) {
   uartSend(cmd, controlVal, false);
 #endif
 }
+
+#endif // INCLUDE_UART
 
 /************************* initialise *************************/
 

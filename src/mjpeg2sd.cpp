@@ -1310,7 +1310,7 @@ bool initCam() {
       retries--;
     }
   }
-  setLamp(DevStatus::STARTING, lampLevel);
+  setLamp(DevStatus::STARTING);
   if (err != ESP_OK) {
     snprintf(saveFailure, SF_LEN, "Camera init error 0x%X:%s on %s", err, espErrMsg(err), CAM_BOARD); // Replaced unsafe sprintf with bounded snprintf.
   }

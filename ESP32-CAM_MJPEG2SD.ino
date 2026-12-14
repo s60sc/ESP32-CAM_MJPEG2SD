@@ -8,6 +8,7 @@
 #include "ESP32-CAM_MJPEG2SD.h"
 
 void setup() {
+
   vTaskDelay(pdMS_TO_TICKS(1000)); // pre-start delay to partially address the cold-start problem
   bool res = utilsStartup();
 #ifndef AUXILIARY
@@ -18,10 +19,12 @@ void setup() {
   }
 #endif
   // connect network (WiFi or Ethernet per config) and start web server
-  if (res && startNetwork()) {
-    // start rest of services
-    appSetup(); 
-    checkMemory();
+  if (startNetwork()) {
+    if (res) {
+      // start rest of services
+      appSetup(); 
+      checkMemory();
+    }
   }
   checkAppReady();
 }

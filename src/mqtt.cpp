@@ -231,7 +231,14 @@ void startMqttClient(void){
   }
   
   if (mqttConnected) {
-    LOG_VRB("MQTT already running.. Exiting");
+    LOG_VRB("MQTT already running, exiting");
+    return;
+  }
+
+  if (mqtt_client != nullptr) {
+    // A client already exists (eg still reconnecting after a disconnect)
+    // esp-mqtt retries internally by default
+    LOG_VRB("MQTT client already exists, letting it reconnect");
     return;
   }
     

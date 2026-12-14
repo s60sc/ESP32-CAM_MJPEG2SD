@@ -256,6 +256,11 @@ static void setWifiAP() {
     } 
     if (apNaptAllowed()) WiFi.AP.enableNAPT(true);
     else LOG_WRN("AP has no password: open for setup only, no routing to LAN. Set 'AP Mode Wifi Password'");
+    if (!AP_SSID[0]) {
+      // startup failure unable to access configs
+      sprintf(AP_SSID, "%s_%012llX", APP_NAME, ESP.getEfuseMac());
+      LOG_WRN("Starting AP SSID: %s due to startup failure", AP_SSID);
+    }
     WiFi.AP.create(AP_SSID, AP_Pass, WiFi.channel());
     // allow AP time to start
     uint32_t t0 = millis();

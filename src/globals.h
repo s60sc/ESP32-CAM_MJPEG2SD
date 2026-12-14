@@ -220,7 +220,7 @@ void saveRamLog(const char* ramLogName);
 esp_err_t sendChunks(File df, httpd_req_t *req, bool endChunking = true);
 void sendSSE(const char* eventType, const char* eventData);
 void setFolderName(const char* fname, char* fileName, size_t fileNameSize);
-void setLamp(uint8_t lampLevel);
+void setLamp(uint8_t newLampLevel);
 void setPeripheralResponse(const byte pinNum, const uint32_t responseData);
 void setupADC();
 void showHWM(const char* msg);
@@ -247,6 +247,7 @@ bool urlEncode(const char* inVal, char* encoded, size_t maxSize);
 bool updateGNSS();
 uint32_t usePeripheral(const byte pinNum, const uint32_t receivedData);
 bool utilsStartup();
+bool printWakeupReason();
 void wsAsyncSendBinary(uint8_t* data, size_t len);
 bool wsAsyncSendJson(const char* dataType, const char* wsData);
 bool wsAsyncSendText(const char* wsData);
@@ -548,7 +549,7 @@ static inline void logSubmit(logLevel_t level, const char* timestamp, const char
 #define LOG_WRN(fmt, ...) LOG_SUBMIT(LOG_LEVEL_WARN, fmt, ##__VA_ARGS__)
 #define LOG_INF(fmt, ...) LOG_SUBMIT(LOG_LEVEL_INFO, fmt, ##__VA_ARGS__)
 #define LOG_ALT(fmt, ...) LOG_SUBMIT(LOG_LEVEL_ALERT, fmt, ##__VA_ARGS__)
-#define LOG_DBG(fmt, ...) LOG_SUBMIT(LOG_LEVEL_DEBUG, fmt, ##__VA_ARGS__)
+#define LOG_DBG(fmt, ...) do {LOG_SUBMIT(LOG_LEVEL_DEBUG, fmt, ##__VA_ARGS__); delay(FLUSH_DELAY);} while(0)
 #define LOG_VRB(fmt, ...) do {if (dbgVerbose) LOG_SUBMIT(LOG_LEVEL_VERBOSE, fmt, ##__VA_ARGS__);} while(0)
 #define LOG_CMD(fmt, ...) LOG_SUBMIT(LOG_LEVEL_COMMAND, fmt, ##__VA_ARGS__)
 #define LOG_PRT(buff, bufflen) log_print_buf((const uint8_t*)buff, bufflen)

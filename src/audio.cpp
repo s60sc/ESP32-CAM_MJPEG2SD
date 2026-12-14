@@ -58,7 +58,8 @@ int micSdPin = -1;  // I2S SD, PDM DAT
 // I2S Amplifier pins
 // MAX98357A 
 // SD leave as mono (unconnected)
-// Gain: 100k to GND works, not direct to GND. Unconnected is 9 dB 
+// Gain: 100k to GND works, not direct to GND. Unconnected is 9 dB
+// Use 5V power supply
 int mampBckIo = -1; // I2S BCLK or SCK
 int mampSwsIo = -1;  // I2S LRCLK or WS
 int mampSdIo = -1;   // I2S DIN
@@ -76,11 +77,6 @@ const size_t sampleBytes = DMA_BUFF_LEN * sampleWidth;
 int16_t* sampleBuffer = NULL;
 static uint8_t* wsBuffer = NULL;
 static size_t wsBufferLen = 0;
-
-// Shared semaphore to signal audioStream (in streamServer.cpp) that audio data is ready.
-// IMPORTANT: Ensure this is declared as 'extern SemaphoreHandle_t audioReadySemaphore;' in appGlobals.h
-// and the 'static' declaration in streamServer.cpp is removed to avoid multiple definition errors.
-extern SemaphoreHandle_t audioReadySemaphore;
 
 // Event-driven wait semaphore to replace fixed delay polling for browser mic input
 static SemaphoreHandle_t wsAudioReadySemaphore = NULL;
@@ -211,10 +207,6 @@ size_t updateWavHeader() {
 
 #ifdef ISVC
 
-#if !INCLUDE_RTSP
-bool rtspAudio = false;
-#endif
-
 static size_t micInput() {
   // get input from browser mic or else esp mic
   size_t bytesRead = (micRem) ? wsBufferLen : espMicInput();
@@ -299,7 +291,7 @@ static void makeRecording() {
       if (stopAudio.load(std::memory_order_relaxed)) break;
     } // psram full
     bool stopped = stopAudio.load(std::memory_order_relaxed);
-    if (!stopped) wsJsonSend("stopRec", "1");
+    wsAsyncSendText("#R1"); 
     totalSamples = (recAudioBytes  - WAV_HDR_LEN) / sampleWidth;
     LOG_INF("%s recording of %d samples", stopped ? "Stopped" : "Finished",  totalSamples);
     stopAudio.store(true, std::memory_order_relaxed);
@@ -315,7 +307,7 @@ static void playRecording() {
       if (stopAudio.load(std::memory_order_relaxed)) break;
     }
     bool stopped = stopAudio.load(std::memory_order_relaxed);
-    if (!stopped) wsJsonSend("stopPlay", "1");
+    wsAsyncSendText("#P1"); 
     LOG_INF("%s playing of %d samples", stopped ? "Stopped" : "Finished", totalSamples);
     stopAudio.store(true, std::memory_order_relaxed);
   } else LOG_WRN("PSRAM needed to record and play");
@@ -441,7 +433,6 @@ static void camActions() {
       if (spkrRem) wsAsyncSendBinary((uint8_t*)sampleBuffer, bytesRead);
     } else {
       // Minimal yield to prevent WDT reset and CPU starvation if I2S returns 0
-      // Preferred over arbitrary delay(20) to reduce jitter
       vTaskDelay(pdMS_TO_TICKS(1));
     }
   }
@@ -508,14 +499,18 @@ void prepAudio() {
 #ifdef ISCAM
   predefPins();
 #endif
-  if (MIC_CHAN == I2S_NUM_1 && !I2Smic) LOG_WRN("Only I2S devices supported on I2S_NUM_1");
-  else {
-    if (micSdPin <= 0) LOG_WRN("Microphone pins not defined");
+  if (!micRem) {
+    if (MIC_CHAN == I2S_NUM_1 && !I2Smic) LOG_WRN("Only I2S devices supported on I2S_NUM_1");
     else {
-      micUse = setupMic(); 
-      if (micUse) LOG_INF("Sound capture is available using %s mic on I2S%i with gain %d", micLabels[I2Smic], MIC_CHAN, micGain);
-      else LOG_WRN("Unable to start ESP mic");
+      if (micSdPin <= 0) LOG_WRN("Microphone pins not defined");
+      else {
+        micUse = setupMic(); 
+        if (micUse) LOG_INF("Sound capture is available using %s mic on I2S%i with gain %d", micLabels[I2Smic], MIC_CHAN, micGain);
+        else LOG_WRN("Unable to start ESP mic");
+      }
     }
+  }
+  if (!spkrRem) {
     if (mampSdIo <= 0) LOG_WRN("Amplifier pins not defined");
     else {
       ampUse = setupAmp();
@@ -523,7 +518,7 @@ void prepAudio() {
       else LOG_WRN("Unable to start ESP amp");
     }
   }
-
+  
   if (sampleBuffer == NULL) sampleBuffer = (int16_t*)malloc(sampleBytes);
   if (wsBuffer == NULL) wsBuffer = (uint8_t*)malloc(MAX_PAYLOAD_LEN);
   if (audioBuffer == NULL && psramFound()) audioBuffer = (uint8_t*)ps_malloc(sampleBytes);
@@ -543,7 +538,6 @@ void prepAudio() {
     wsAudioReadySemaphore = xSemaphoreCreateBinary();
   }
   // Note: audioReadySemaphore is defined globally above to share with streamServer.cpp
-  
   if (audioHandle == NULL) xTaskCreateWithCaps(audioTask, "audioTask", AUDIO_STACK_SIZE, NULL, AUDIO_PRI, &audioHandle, STACK_MEM);
 #ifdef ISCAM
   xTaskNotifyGive(audioHandle);

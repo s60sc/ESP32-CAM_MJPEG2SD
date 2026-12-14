@@ -257,8 +257,9 @@ static void showBacktrace() {
   }
 }
 
-static void printWakeupReason() {
+bool printWakeupReason() {
   uint32_t causes = 0;
+  bool ioWake = false;
 #if ESP_ARDUINO_VERSION < ESP_ARDUINO_VERSION_VAL(4, 0, 0)
   esp_sleep_wakeup_cause_t cause = esp_sleep_get_wakeup_cause();
   if (cause != ESP_SLEEP_WAKEUP_UNDEFINED) causes = (1UL << cause);
@@ -266,13 +267,14 @@ static void printWakeupReason() {
   causes = esp_sleep_get_wakeup_causes();
 #endif
   if (causes == 0) LOG_INF("Wakeup by reset");
-  if (causes & (1UL << ESP_SLEEP_WAKEUP_EXT0))     LOG_INF("Wakeup by external signal using RTC_IO");
+  if (causes & (1UL << ESP_SLEEP_WAKEUP_EXT0))     { LOG_INF("Wakeup by external signal using RTC_IO"); ioWake = true; }
   if (causes & (1UL << ESP_SLEEP_WAKEUP_EXT1))     LOG_INF("Wakeup by external signal using RTC_CNTL");
   if (causes & (1UL << ESP_SLEEP_WAKEUP_TIMER))    LOG_INF("Wakeup by internal timer");
   if (causes & (1UL << ESP_SLEEP_WAKEUP_TOUCHPAD)) LOG_INF("Wakeup by touchpad");
   if (causes & (1UL << ESP_SLEEP_WAKEUP_ULP))      LOG_INF("Wakeup by ULP program");
   if (causes & (1UL << ESP_SLEEP_WAKEUP_GPIO))     LOG_INF("Wakeup by GPIO");
   if (causes & (1UL << ESP_SLEEP_WAKEUP_UART))     LOG_INF("Wakeup by UART");
+  return ioWake;
 }
 
 static esp_reset_reason_t printResetReason() {

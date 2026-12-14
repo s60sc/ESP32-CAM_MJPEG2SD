@@ -672,6 +672,17 @@ void applyState() {
   portEXIT_CRITICAL(&m_mux);
 }
 
+// Set device status: colour and blink rate come from the predeclared table.
+static void updateStatusLed(DevStatus s) {
+  thisStatus = s;
+  applyState();
+}
+
+static void setLedBrightness(Brightness b) {
+  thisBright = b;
+  applyState();
+}
+
 static void setupLamp() {
   // setup lamp LED according to type
   if (!lampInit) {
@@ -727,7 +738,12 @@ static void setupLamp() {
         }
       }
       lampInit = true;
-      lampLevel > 0 ? setLamp(lampLevel) : setLamp((uint8_t)Brightness::Medium);
+      if (lampLevel > 0) setLedBrightness ((Brightness)lampLevel);
+      // show lamp status during startup if off
+      else {
+        Brightness b = (lampType == (int)LedType::Mono) ? Brightness::High : Brightness::Low;
+        setLedBrightness(b);
+      }
  #ifdef LED_GPIO_NUM
       if (lampCfgChanged) updateStatus("save", "0", true);
  #endif
@@ -736,41 +752,17 @@ static void setupLamp() {
   } 
 }
 
-// Set device status: colour and blink rate come from the predeclared table.
-static void updateStatusLed(DevStatus s) {
-  thisStatus = s;
-  applyState();
-}
-
-// Set overall brightness (perceptually scaled)
-static void setLedBrightness(Brightness b) {
-  thisBright = b;
-  applyState();
-}
-
-void setLamp(uint8_t lampLevel) {
-  setLamp(DevStatus::READY, (Brightness)lampLevel);
-}
-
-void setLamp(DevStatus s, uint8_t lampLevel) {
-  setLamp(s, (Brightness)lampLevel);
-}
-
 void setLamp(DevStatus s) {
-  if (lampType == (int)LedType::WS2812) setLamp(s, Brightness::Low);
-  else setLamp(s, Brightness::High);
-}
-
-void setLamp(DevStatus s, Brightness b) {
   // control lamp status
   if (lampPin) {
     if (!lampInit) setupLamp();
-    if (lampInit) {
-      if (b == Brightness::Off && !appSetupDone) b = Brightness::Medium; // show lamp status during startup if off      
-      updateStatusLed(s);
-      setLedBrightness(b);
-    }
+    if (lampInit) updateStatusLed(s);
   }
+}
+
+void setLamp(uint8_t newLampLevel) {
+  // Set overall brightness (perceptually scaled)
+  setLedBrightness((Brightness)newLampLevel);
 }
 
 void twinkleLed(uint8_t ledPin, uint16_t interval, uint8_t blinks) {
@@ -876,7 +868,7 @@ bool checkAppReady() {
   bool ok = !startupFailure[0];
   if (ok) appSetupDone = true;
   if (!ok) LOG_WRN("%s", startupFailure);
-  ok ? setLamp(DevStatus::READY, lampLevel) : setLamp(DevStatus::FAILURE, Brightness::Low);
+  ok ? setLamp(DevStatus::READY) : setLamp(DevStatus::FAILURE);
   return ok;
 }
 
@@ -907,7 +899,7 @@ bool utilsStartup() {
   // Load saved user configuration
   if (res) res = loadConfig();
   setupLamp();
-  setLamp(DevStatus::STARTING, lampLevel);
+  setLamp(DevStatus::STARTING);
 #ifdef DEV_ONLY
   devSetup();
 #endif

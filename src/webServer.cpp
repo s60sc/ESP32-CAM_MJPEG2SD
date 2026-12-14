@@ -16,7 +16,7 @@ static char retainAction[2];
 int refreshVal = 5000; // msecs
 
 static httpd_handle_t httpServer = NULL; // web server port
-static int fdWs = -1; // websocket sockfd
+static std::atomic<int> fdWs{-1}; // websocket sockfd
 static httpd_handle_t sseSocketHD = NULL; // SSE support
 static int sseSocketFD = -1;
 static SemaphoreHandle_t sseMutex = NULL;
@@ -210,7 +210,7 @@ static esp_err_t indexHandler(httpd_req_t* req) {
     return ESP_OK;
   }
   // Show wifi wizard if not setup, using access point mode
-  if (!STORAGE.exists(INDEX_PAGE_PATH) && !netIsConnected()) {
+  if (!STORAGE.exists(INDEX_PAGE_PATH) && (!netIsConnected() || !ST_SSID[0])) {
     // Open a basic wifi setup page
     httpd_resp_set_type(req, "text/html");
     return httpd_resp_sendstr(req, setupPage_html);
@@ -475,7 +475,9 @@ static esp_err_t sseHandler(httpd_req_t *req) {
                           "Access-Control-Allow-Origin: *\r\n"
                           "Content-Type: text/event-stream\r\n\r\n"
                           "retry: 5000\r\n\r\n";
+  int oldFd = -1;
   if (sseMutex && xSemaphoreTake(sseMutex, pdMS_TO_TICKS(200)) == pdTRUE) {
+    oldFd = sseSocketFD;
     sseSocketHD = req->handle;
     sseSocketFD = httpd_req_to_sockfd(req);
     int res = httpd_socket_send(sseSocketHD, sseSocketFD, sseHeader, strlen(sseHeader), 0);
@@ -485,10 +487,12 @@ static esp_err_t sseHandler(httpd_req_t *req) {
     }
     xSemaphoreGive(sseMutex);
   }
+  if (oldFd >= 0 && oldFd != sseSocketFD) killSocket(oldFd);
   return ESP_OK;
 }
 
 static void onClose(httpd_handle_t hd, int fd) {
+  // SSE
   if (sseMutex && xSemaphoreTake(sseMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
     if (fd == sseSocketFD) {
       sseSocketFD = -1;
@@ -499,6 +503,13 @@ static void onClose(httpd_handle_t hd, int fd) {
     sseSocketFD = -1;
     sseSocketHD = NULL;
   }
+
+  // WebSocket
+  if (fd == fdWs.load(std::memory_order_relaxed)) {
+    LOG_VRB("websocket %d closed", fd);
+    fdWs.store(-1, std::memory_order_relaxed);
+    appSpecificWsHandler("X");
+  } 
   close(fd);
 }
 
@@ -579,7 +590,7 @@ esp_err_t uploadHandler(httpd_req_t *req) {
     // partition update - sketch or SPIFFS
     LOG_INF("Firmware update using file %s", inFileName);
     OTAprereq();
-    if (fdWs >= 0) httpd_sess_trigger_close(httpServer, fdWs);
+    if (fdWs.load(std::memory_order_relaxed) >= 0) httpd_sess_trigger_close(httpServer, fdWs);
     // a spiffs binary must have 'spiffs' in the filename
     int cmd = (strstr(inFileName, "spiffs") != NULL) ? U_SPIFFS : U_FLASH;
     if (cmd == U_SPIFFS) STORAGE.end(); // close relevant file system
@@ -682,7 +693,7 @@ static esp_err_t sendCrossOriginHeader(httpd_req_t *req) {
 }
 
 static bool checkWsSocketStatus() {
-  // Check if connection is active and is a WebSocket
+  // Check if connection is active and is a WebSocket (0: invalid, 1: http, 2: ws)
   return (httpd_ws_get_fd_info(httpServer, fdWs) == HTTPD_WS_CLIENT_WEBSOCKET) ? true : false;
 }
 
@@ -697,7 +708,7 @@ bool wsAsyncSendText(const char* wsData) {
     wsPkt.type = HTTPD_WS_TYPE_TEXT;
     wsPkt.final = true;
     esp_err_t ret = httpd_ws_send_frame_async(httpServer, fdWs, &wsPkt);
-    ////if (ret != ESP_OK) LOG_WRN("websocket send failed with %s", esp_err_to_name(ret));
+    if (ret != ESP_OK) LOG_VRB("websocket send failed with %s", esp_err_to_name(ret));
     return ret == ESP_OK ? true : false;
   } 
   return false;
@@ -733,23 +744,25 @@ static esp_err_t wsHandler(httpd_req_t *req) {
   // if a new connection is received, the old connection is closed, but the browser
   // page on the newer connection may need to be manually refreshed to take over the log
   esp_err_t ret = ESP_OK;
-  if (req->method == HTTP_GET) {
-    if (!checkAuth(req)) return ESP_OK;
-    // websocket connection request from browser client
-    if (fdWs != -1) {
-      if (fdWs != httpd_req_to_sockfd(req)) {
-        // websocket connection from browser when another browser connection is active
-        LOG_VRB("closing connection, as newer Websocket on %u", httpd_req_to_sockfd(req));
-        // kill older connection
-        killSocket();
-      }
+  int newSkt = httpd_req_to_sockfd(req);
+  int oldSkt = fdWs.load(std::memory_order_relaxed);
+  if (oldSkt != newSkt) {
+    if (oldSkt == -1) {
+      // new websocket connection request from browser client
+      if (!checkAuth(req)) return ESP_OK;
+    } else {
+      // newest wins, kill older connection
+      killSocket(oldSkt);
+      // websocket connection from browser when another browser connection is active
+      LOG_VRB("closing connection %u, as newer Websocket on %u", oldSkt, newSkt);
     }
-    fdWs = httpd_req_to_sockfd(req);
+    fdWs.store(newSkt, std::memory_order_relaxed);
     if (fdWs < 0) {
       LOG_WRN("failed to get socket number");
       ret = ESP_FAIL;
-    } else LOG_VRB("Websocket connection: %d", fdWs);
-  } else {
+    } else LOG_VRB("Websocket connection: %d", fdWs.load());
+  }
+  if (ret == ESP_OK) {
     // data content received
     httpd_ws_frame_t wsPkt;
     uint8_t wsMsg[MAX_PAYLOAD_LEN];
@@ -759,27 +772,21 @@ static esp_err_t wsHandler(httpd_req_t *req) {
     if (ret == ESP_OK) {
       if (wsPkt.len >= MAX_PAYLOAD_LEN) {
         LOG_ERR("websocket payload too long %d", wsPkt.len);
-        return ESP_FAIL;
+        ret = ESP_FAIL;
       }
-      wsMsg[wsPkt.len] = 0; // terminator
-      if (wsPkt.type == HTTPD_WS_TYPE_BINARY && wsPkt.len) appSpecificWsBinHandler(wsMsg, wsPkt.len);
-      else if (wsPkt.type == HTTPD_WS_TYPE_TEXT) appSpecificWsHandler((const char*)wsMsg);
-      else if (wsPkt.type == HTTPD_WS_TYPE_CLOSE) appSpecificWsHandler("X");
+      if (ret == ESP_OK) {
+        wsMsg[wsPkt.len] = 0; // terminator
+        if (wsPkt.type == HTTPD_WS_TYPE_BINARY && wsPkt.len) appSpecificWsBinHandler(wsMsg, wsPkt.len);
+        else if (wsPkt.type == HTTPD_WS_TYPE_TEXT) appSpecificWsHandler((const char*)wsMsg);
+      }
     } else LOG_ERR("websocket receive failed with %s", esp_err_to_name(ret));
   }
   return ret;
 }
 
 void killSocket(int skt) {
-  // user requested
-  if (skt == -99) {
-    skt = fdWs;
-    fdWs = -1;
-  }
-  if (skt >= 0) {
-    httpd_sess_trigger_close(httpServer, skt);
-    delay(10);
-  }
+  if (skt == -99) skt = fdWs.exchange(-1); // user requested
+  if (skt >= 0) httpd_sess_trigger_close(httpServer, skt);
 }
 
 /*
@@ -839,16 +846,14 @@ bool startWebServer() {
   
     //config.user_cb = https_server_user_callback;
     config.httpd.server_port = HTTPS_PORT;
-////config.backlog = 16;                 // Queue incoming connections during spikes
-////config.open_timeout = 5;             // Close connections if no data is sent within 5s
     config.httpd.max_resp_headers = 16;		 // maximum number of headers in an HTTP response
     config.httpd.keep_alive_enable = true;     // Enable persistent connections
     config.httpd.keep_alive_idle = 10;         // Seconds before sending Keep-Alive probes
     config.httpd.keep_alive_interval = 5;      // Seconds between Keep-Alive probes
-    config.httpd.lru_purge_enable = true; // close least used socket 
+    config.httpd.lru_purge_enable = true;
     config.httpd.close_fn = onClose;
     config.httpd.max_uri_handlers = MAX_HANDLERS;
-    config.httpd.max_open_sockets = HTTP_CLIENTS + MAX_STREAMS;
+    config.httpd.max_open_sockets = 7;
     config.httpd.task_priority = HTTP_PRI;
     //config.httpd.uri_match_fn = httpd_uri_match_wildcard;
     res = httpd_ssl_start(&httpServer, &config);
@@ -862,8 +867,6 @@ bool startWebServer() {
     config.stack_size = SERVER_STACK_SIZE;
 #endif
     config.server_port = HTTP_PORT;
-////config.backlog = 16;             // Queue incoming connections during spikes
-////config.open_timeout = 5;         // Close connections if no data is sent within 5s
     config.max_resp_headers = 16;		     // maximum number of headers in an HTTP response
     config.keep_alive_enable = true;     // Enable persistent connections
     config.keep_alive_idle = 10;         // Seconds before sending Keep-Alive probes
@@ -871,7 +874,7 @@ bool startWebServer() {
     config.lru_purge_enable = true;
     config.close_fn = onClose;
     config.max_uri_handlers = MAX_HANDLERS;
-    config.max_open_sockets = HTTP_CLIENTS + MAX_STREAMS;
+    config.max_open_sockets = 7;
     config.task_priority = HTTP_PRI;
     //config.uri_match_fn = httpd_uri_match_wildcard;
     config.send_wait_timeout = 3;

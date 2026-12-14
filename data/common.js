@@ -1,5 +1,5 @@
 
-        // s60sc 2023, 2024, 2025
+        // s60sc 2023 - 2026
         // with ideas from @rjsachse
 
         /*********** initialisation  ***********/
@@ -120,7 +120,7 @@
                 // event.codes:
                 //   1006 if server not available, or another web page is already open
                 //   1005 if closed from app
-                if (pageVisible) setTimeout(initWebSocket(index), 100); 
+                if (pageVisible) setTimeout(() => initWebSocket(index), 100); 
               }
             }
             return wsSkt[index] ? true : false;
@@ -166,7 +166,7 @@
           return true;
         }
 
-        // periodically check that connection is still up
+        // periodically check that ws connection is still up
         function heartbeat() {
           hbTimer = setInterval(function() {
             wsSkt.forEach((element, index) => {
@@ -689,7 +689,7 @@
                   wsSkt[index].close();
                 }
               });
-              // local change: free the device's single SSE socket while nobody is looking
+              // free the device's single SSE socket while nobody is looking
               if (eventSource) {
                 eventSource.close();
                 eventSource = null;
@@ -701,7 +701,7 @@
               wsServers.forEach((element, index) => {
                 if (wsServers[index] && !wsSkt[index]) initWebSocket(index);
               });
-              // local change: reopen the live log and refresh once
+              // lreopen the live log and refresh once
               if (doInitSSE && !eventSource) startEventSource();
               if (!doLoadStatus) configStatus(true);
             }
@@ -739,10 +739,11 @@
           appendLogLine(log, logText);
           while (log.childElementCount > MAX_LOG_LINES) log.removeChild(log.firstElementChild);
           if (atBottom) log.scrollTop = log.scrollHeight;
+          console.log(logText);
         }
 
         function isAlignedLine(line) {
-          // local change: tables and lists from System info (no "[time function]" prefix) are
+          // tables and lists from System info (no "[time function]" prefix) are
           // aligned with spaces: task table "| ... |", partition table, pin list, "-----" rules
           if (!line.trim() || /^\[\d/.test(line)) return false;
           return /^\s|^\||^-{5,}/.test(line) || / {2,}\S/.test(line);
@@ -768,7 +769,7 @@
 
         function colorise(line) {
           // color message according to its type
-          // local change: escape first, log lines can contain host names or URLs chosen by others
+          // escape first, log lines can contain host names or URLs chosen by others
           const text = escapeHtml(line);
           let colorVar = "";
           if (line.substring(0, 25).includes("WARN")) colorVar = "warnColor";
@@ -1160,7 +1161,7 @@
         const audioWorkletScript = createMicAudioWorkletScript(sampleRateRatio);
         try {
           if (!audioContextMic || audioContextMic.state === 'closed') audioContextMic = new AudioContext({ sampleRate: inSampleRate });
-          if (!audioContextSpkr.audioWorklet) alert('Mic: AudioWorklet not supported in this browser/environment');
+          if (!audioContextMic.audioWorklet) alert('Mic: AudioWorklet not supported in this browser/environment');
           else {
             micStream = await navigator.mediaDevices.getUserMedia({ audio: { noiseSuppression: true, echoCancellation: true, autoGainControl: true } });
             const source = audioContextMic.createMediaStreamSource(micStream);
@@ -1227,13 +1228,27 @@
             constructor() {
               super();
               this.buffer = new Float32Array(0);
+              this.endPending = false;
               this.port.onmessage = this.handleMessage.bind(this);
             }
 
             handleMessage(event) {
-              const int16Array = new Int16Array(event.data);
+              const d = event.data;
+
+              // control messages
+              if (!(d instanceof ArrayBuffer)) {
+                if (d && d.type === 'end') this.endPending = true;
+                else if (d && d.type === 'clear') {
+                  this.buffer = new Float32Array(0);
+                  this.endPending = false;
+                }
+                return;
+              }
+
+              // audio data
+              const int16Array = new Int16Array(d);
               const float32Array = new Float32Array(int16Array.length);
-              for (let i = 0; i < int16Array.length; i++) float32Array[i] = int16Array[i] / 0x8000; // Convert int16 to float32
+              for (let i = 0; i < int16Array.length; i++) float32Array[i] = int16Array[i] / 0x8000;
               const newBuffer = new Float32Array(this.buffer.length + float32Array.length);
               newBuffer.set(this.buffer);
               newBuffer.set(float32Array, this.buffer.length);
@@ -1241,14 +1256,25 @@
             }
 
             process(inputs, outputs) {
-              const output = outputs[0];
-              const channel = output[0];
+              const channel = outputs[0][0];
               const requiredSize = channel.length;
 
-              if (this.buffer.length < requiredSize) channel.fill(0);
-              else {
+              if (this.buffer.length >= requiredSize) {
                 channel.set(this.buffer.subarray(0, requiredSize));
                 this.buffer = this.buffer.subarray(requiredSize);
+              } else if (this.endPending && this.buffer.length > 0) {
+                // final partial block: play the tail instead of dropping it
+                channel.fill(0);
+                channel.set(this.buffer);
+                this.buffer = new Float32Array(0);
+              } else {
+                channel.fill(0);
+              }
+
+              // server has finished sending AND everything has been output
+              if (this.endPending && this.buffer.length === 0) {
+                this.endPending = false;
+                this.port.postMessage({ type: 'drained' });
               }
 
               return true;
@@ -1268,8 +1294,23 @@
           await audioContextSpkr.audioWorklet.addModule('data:text/javascript;base64,' + btoa(audioWorkletScript));
           pcmNode = new AudioWorkletNode(audioContextSpkr, 'pcmProcessor');
           pcmNode.connect(audioContextSpkr.destination);
+
+          pcmNode.port.onmessage = (e) => {
+            if (e.data.type === 'drained') {
+              // last sample has been handed to the audio graph; allow for hardware output latency
+              const latencyMs = (audioContextSpkr.outputLatency || audioContextSpkr.baseLatency || 0) * 1000;
+              setTimeout(() => customSvrMsg("#P2"), latencyMs);
+            }
+          };
+
           initWebSocket(index);
         }
+      }
+      
+      function spkrClosed() {
+        // if speaker still active, close it when audio output finished
+        if (pcmNode) pcmNode.port.postMessage({ type: 'end' });
+        return !pcmNode;
       }
 
       async function outputSpkr(audioData) {

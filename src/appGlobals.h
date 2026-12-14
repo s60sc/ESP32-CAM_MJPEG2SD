@@ -25,8 +25,8 @@
 #endif
 #include "camera_pins.h"
 
-#define APP_VER "10.10.4"
-#define CFG_VER 43 // to determine if newer data files need to be loaded
+#define APP_VER "10.10.5"
+#define CFG_VER 44 // to determine if newer data files need to be loaded
 
 #if INCLUDE_DRONE // camDrone.cpp, opticalFlow.cpp, usbDS4.cpp
 //// #define ESPNOW_RECEIVER  // comment out to use USB DS4 on MJPEG2SD device for testing rather than via ESP-NOW
@@ -60,6 +60,8 @@
   #define INCLUDE_RTSP true 
  #endif // AUXILIARY
 #endif // INCLUDE_DRONE
+
+#define NO_WIFI_SLEEP
 
 #define DEBUG_MEM false // leave as false
 #define FLUSH_DELAY 0 // for debugging crashes
@@ -255,8 +257,7 @@ void setCamPan(int panVal);
 void setCamTilt(int tiltVal);
 uint8_t setFPS(uint8_t val);
 uint8_t setFPSlookup(uint8_t val);
-void setLamp(DevStatus s, uint8_t lampLevel);
-void setLamp(DevStatus s, Brightness b);
+void setLamp(DevStatus s);
 void setLightsRC(bool lightsOn);
 void setSteering(int steerVal);
 void setStepperPin(uint8_t pinNum, uint8_t pinPos);
