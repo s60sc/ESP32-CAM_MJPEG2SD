@@ -51,31 +51,81 @@ size_t maxFrameBuffSize;
 static int frameLimit;
 char saveFailure[SF_LEN] = {0};
 
-// header and reporting info
-static uint32_t vidSize; // total video size
-static uint16_t frameCnt;
-static uint32_t startTime; // total overall time
-static uint32_t dTimeTot; // total frame decode/monitor time
-static uint32_t fTimeTot; // total frame buffering time
-static uint32_t wTimeTot; // total SD write time
-static uint32_t oTime; // file opening time
-static uint32_t cTime; // file closing time
-static uint32_t sTime; // file streaming time
-
-// SD card storage
+// SD card storage buffer (kept global to avoid struct bloat)
 uint8_t iSDbuffer[(RAMSIZE + CHUNK_HDR) * 2];
-static size_t highPoint;
 static File aviFile;
 static char aviFileName[FILE_NAME_LEN];
 
-// SD playback
+// SD playback objects (kept global to avoid struct bloat)
 static File playbackFile;
 static char partName[FILE_NAME_LEN];
-static size_t readLen;
-static uint8_t recFPS;
-static uint16_t recFPSinterval;
-static uint32_t recDuration;
 bool doPlayback = false; // controls playback
+
+// State structure for processFrame to reduce active registers and optimize cache.
+// Fields are grouped by size and ordered by first access to optimize hardware prefetcher.
+struct MotionCheckState {
+  // 4-byte fields (ordered by first access)
+  uint32_t lastRecoveryTime;    // First access: recovery check
+  uint32_t recoveryAttempts;    // Second access: recovery check
+  uint32_t lastFrameRefWarning; // Third access: frame retention check
+  uint32_t lastStallLogTime;    // Fourth access: stream stall check
+  int32_t  lastStalledStream;   // Fifth access: stream stall check
+  
+  // 1-byte fields (ordered by first access)
+  bool     haveMotion;          // Sixth access: motion state
+}; // Total size: 21 bytes + 3 bytes padding = 24 bytes (fits in one cache line)
+
+static MotionCheckState motionState = {0, 0, 0, 0, -1, false};
+
+// State structure for AVI recording to reduce active registers and optimize cache.
+// Fields are grouped by size and ordered by first access to optimize hardware prefetcher.
+struct AviRecordState {
+  // 4-byte fields (ordered by first access in openAvi/saveFrame/closeAvi)
+  uint32_t oTime;         // Time required to open the AVI file.
+  uint32_t startTime;     // Timestamp when the recording started.
+  uint32_t dTimeTot;      // Total time spent monitoring or decoding frames.
+  uint32_t fTimeTot;      // Total time spent buffering frame data.
+  uint32_t wTimeTot;      // Total time spent writing data to the SD card.
+  uint32_t vidSize;       // Total accumulated size of the recorded video.
+  size_t highPoint;       // Current write position in the SD buffer.
+  uint32_t cTime;         // Time required to close and finalize the AVI file.
+  
+  // 2-byte fields
+  uint16_t frameCnt;      // Total number of frames recorded.
+}; // Total size: 34 bytes + 2 bytes padding = 36 bytes
+
+static AviRecordState recordState = {0};
+
+// State structure for AVI playback to reduce active registers and optimize cache.
+// Fields are grouped by size and ordered by first access to optimize hardware prefetcher.
+struct AviPlaybackState {
+  // 4-byte fields (ordered by first access in openSDfile/getNextFrame/readSD)
+  uint32_t recDuration;   // Original recording duration in seconds.
+  uint32_t sTime;         // Timestamp when the streaming playback started.
+  uint32_t hTime;         // Timestamp of the last HTTP send operation.
+  uint32_t hTimeTot;      // Total time spent on HTTP send operations.
+  uint32_t tTimeTot;      // Total time spent waiting for frame rate intervals.
+  size_t remainingFrame;  // Number of bytes remaining in the current JPEG frame.
+  size_t buffLen;         // Length of the current data block read from the SD card.
+  size_t buffOffset;      // Current read offset within the playback buffer.
+  size_t readLen;         // Number of bytes read in the latest SD card operation.
+  TickType_t lastWake;    // Tick count of the last frame rate delay.
+  TickType_t period;      // Tick duration for the target playback frame rate.
+  uint32_t vidSize;       // Total accumulated size of the streamed video data.
+  uint32_t fTimeTot;      // Total time spent processing playback buffers.
+  uint32_t wTimeTot;      // Total time spent reading from the SD card.
+  
+  // 2-byte fields
+  uint16_t recFPSinterval;// Milliseconds between frames for the recorded FPS.
+  uint16_t frameCnt;      // Total number of frames streamed during playback.
+  
+  // 1-byte fields
+  uint8_t recFPS;         // Original recorded frames per second.
+  bool remainingBuff;     // Flag indicating if the current buffer still contains data.
+  bool completedPlayback; // Flag indicating if playback finished normally.
+}; // Total size: 63 bytes + 1 byte padding = 64 bytes (fits exactly in one cache line)
+
+static AviPlaybackState playbackState = {0};
 
 // task control
 TaskHandle_t captureHandle = NULL;
@@ -209,18 +259,27 @@ void releaseCapturedFrame(camera_fb_t* frame) {
 
 /**************** capture AVI  ************************/
 
+// Consolidated AVI chunk header creation logic to reduce code size and improve maintainability.
+static inline size_t buildAviChunkHeader(uint8_t* buffer, size_t jpegLen) {
+  uint16_t filler = (4 - (jpegLen & 0x00000003)) & 0x00000003;
+  size_t jpegSize = jpegLen + filler;
+  memcpy(buffer, dcBuf, 4);
+  memcpy(buffer + 4, &jpegSize, 4);
+  return jpegSize;
+}
+
 static void openAvi() {
   // derive filename from date & time, store in date folder
   // time to open a new file on SD increases with the number of files already present
-  oTime = millis();
+  recordState.oTime = millis();
   LOG_CMD("#SR"); // notify browser of recording start
   dateFormat(partName, sizeof(partName), true);
   STORAGE.mkdir(partName); // make date folder if not present
   dateFormat(partName, sizeof(partName), false);
   // open avi file with temporary name
   aviFile = STORAGE.open(AVITEMP, FILE_WRITE);
-  oTime = millis() - oTime;
-  LOG_VRB("File opening time: %lums", oTime);
+  recordState.oTime = millis() - recordState.oTime;
+  LOG_VRB("File opening time: %lums", recordState.oTime);
 #if INCLUDE_AUDIO
   startAudioRecord();
 #endif
@@ -228,9 +287,13 @@ static void openAvi() {
   haveSrt = startTelemetry();
 #endif
   // initialisation of counters
-  startTime = millis();
-  frameCnt = fTimeTot = wTimeTot = dTimeTot = vidSize = 0;
-  highPoint = AVI_HEADER_LEN; // allot space for AVI header
+  recordState.startTime = millis();
+  recordState.frameCnt = 0;
+  recordState.fTimeTot = 0;
+  recordState.wTimeTot = 0;
+  recordState.dTimeTot = 0;
+  recordState.vidSize = 0;
+  recordState.highPoint = AVI_HEADER_LEN; // allot space for AVI header
   prepAviIndex();
 }
 
@@ -238,7 +301,7 @@ static inline bool doMonitor(bool capturing) {
   // monitor incoming frames for motion
   static uint16_t motionCnt = 0;
   // ratio for monitoring stop during capture / movement prior to capture
-  uint16_t checkRate = (capturing) ? FPS * moveStopSecs : FPS / moveStartChecks;
+  uint16_t checkRate = (capturing) ? FPS * moveStopSecs : FPS / (moveStartChecks > 0 ? moveStartChecks : 1);
   if (!checkRate) checkRate = 1;
   if (++motionCnt / checkRate) motionCnt = 0; // time to check for motion
   return !(bool)motionCnt;
@@ -246,8 +309,7 @@ static inline bool doMonitor(bool capturing) {
 
 static void timeLapse(camera_fb_t* fb, bool tlStop = false) {
   // record a time lapse avi
-  // Note that if FPS changed during time lapse recording,
-  //  the time lapse counters wont be modified
+  // Note that if FPS changed during time lapse recording, the time lapse counters wont be modified
   static int frameCntTL, requiredFrames, intervalCnt = 0;
   static int intervalMark = tlSecsBetweenFrames * FPS;
   static File tlFile;
@@ -261,7 +323,8 @@ static void timeLapse(camera_fb_t* fb, bool tlStop = false) {
     if (timeSynchronized) {
       if (!frameCntTL) {
         // initialise time lapse avi
-        requiredFrames = tlDurationMins * 60 / tlSecsBetweenFrames;
+        int safeTlSecs = (tlSecsBetweenFrames > 0) ? tlSecsBetweenFrames : 1; // Guard against division by zero.
+        requiredFrames = tlDurationMins * 60 / safeTlSecs;
         if (requiredFrames > maxFrames) {
           LOG_WRN("Frames required for timelapse %u reduced to max frame limit %u", requiredFrames, maxFrames);
           requiredFrames = maxFrames;
@@ -289,11 +352,7 @@ static void timeLapse(camera_fb_t* fb, bool tlStop = false) {
         if (!lampNight) setLamp(0);
 #endif
         uint8_t hdrBuff[CHUNK_HDR];
-        memcpy(hdrBuff, dcBuf, 4);
-        // align end of jpeg on 4 byte boundary for AVI
-        uint16_t filler = (4 - (fb->len & 0x00000003)) & 0x00000003;
-        uint32_t jpegSize = fb->len + filler;
-        memcpy(hdrBuff + 4, &jpegSize, 4);
+        uint32_t jpegSize = buildAviChunkHeader(hdrBuff, fb->len);
         tlFile.write(hdrBuff, CHUNK_HDR); // jpeg frame details
         tlFile.write(fb->buf, jpegSize);
         buildAviIdx(jpegSize, true, true); // save avi index for frame
@@ -340,57 +399,54 @@ void keepFrame(camera_fb_t* fb) {
 static void saveFrame(camera_fb_t* fb) {
   // save frame on SD card
   uint32_t fTime = millis();
-  // align end of jpeg on 4 byte boundary for AVI
-  uint16_t filler = (4 - (fb->len & 0x00000003)) & 0x00000003;
-  size_t jpegSize = fb->len + filler;
-  // add avi frame header
-  memcpy(iSDbuffer + highPoint, dcBuf, 4);
-  memcpy(iSDbuffer + highPoint + 4, &jpegSize, 4);
-  highPoint += CHUNK_HDR;
-  if (highPoint >= RAMSIZE) {
+  // add avi frame header using consolidated helper
+  size_t jpegSize = buildAviChunkHeader(iSDbuffer + recordState.highPoint, fb->len);
+  recordState.highPoint += CHUNK_HDR;
+  if (recordState.highPoint >= RAMSIZE) {
     // marker overflows buffer
-    highPoint -= RAMSIZE;
+    recordState.highPoint -= RAMSIZE;
     aviFile.write(iSDbuffer, RAMSIZE);
     // push overflow to buffer start
-    memcpy(iSDbuffer, iSDbuffer + RAMSIZE, highPoint);
+    memcpy(iSDbuffer, iSDbuffer + RAMSIZE, recordState.highPoint);
   }
   // add frame content
   size_t jpegRemain = jpegSize;
   uint32_t wTime = millis();
-  while (jpegRemain >= RAMSIZE - highPoint) {
+  while (jpegRemain >= RAMSIZE - recordState.highPoint) {
     // write to SD when RAMSIZE is filled in buffer
-    memcpy(iSDbuffer + highPoint, fb->buf + jpegSize - jpegRemain, RAMSIZE - highPoint);
+    memcpy(iSDbuffer + recordState.highPoint, fb->buf + jpegSize - jpegRemain, RAMSIZE - recordState.highPoint);
     aviFile.write(iSDbuffer, RAMSIZE);
-    jpegRemain -= RAMSIZE - highPoint;
-    highPoint = 0;
+    jpegRemain -= RAMSIZE - recordState.highPoint;
+    recordState.highPoint = 0;
   }
   wTime = millis() - wTime;
-  wTimeTot += wTime;
+  recordState.wTimeTot += wTime;
   LOG_VRB("SD storage time %lu ms", wTime);
   // whats left or small frame
-  memcpy(iSDbuffer + highPoint, fb->buf + jpegSize - jpegRemain, jpegRemain);
-  highPoint += jpegRemain;
+  memcpy(iSDbuffer + recordState.highPoint, fb->buf + jpegSize - jpegRemain, jpegRemain);
+  recordState.highPoint += jpegRemain;
 
   buildAviIdx(jpegSize); // save avi index for frame
-  vidSize += jpegSize + CHUNK_HDR;
-  frameCnt++;
+  recordState.vidSize += jpegSize + CHUNK_HDR;
+  recordState.frameCnt++;
   fTime = millis() - fTime - wTime;
-  fTimeTot += fTime;
+  recordState.fTimeTot += fTime;
   LOG_VRB("Frame processing time %lu ms", fTime);
   LOG_VRB("============================");
 }
 
 static bool closeAvi() {
   // closes the recorded file
-  uint32_t vidDuration = millis() - startTime;
+  uint32_t vidDuration = millis() - recordState.startTime;
+  if (vidDuration == 0) vidDuration = 1; // Guard against division by zero.
   uint32_t vidDurationSecs = lround(vidDuration / 1000.0f);
   logLine();
   LOG_VRB("Capture time %lu, min seconds: %u ", vidDurationSecs, minSeconds);
 
-  cTime = millis();
+  recordState.cTime = millis();
   // write remaining frame content to SD
-  aviFile.write(iSDbuffer, highPoint);
-  size_t readLen = 0;
+  aviFile.write(iSDbuffer, recordState.highPoint);
+  size_t readLen = 0; // local variable shadows global, which is correct
   bool haveWav = false;
 #if INCLUDE_AUDIO
   // add wav file if exists
@@ -404,25 +460,25 @@ static bool closeAvi() {
   }
 #endif
   // save avi index
-  finalizeAviIndex(frameCnt);
+  finalizeAviIndex(recordState.frameCnt);
   do {
     readLen = writeAviIndex(iSDbuffer, RAMSIZE);
     if (readLen) aviFile.write(iSDbuffer, readLen);
   } while (readLen > 0);
   // save avi header at start of file
-  float actualFPS = (1000.0f * (float)frameCnt) / ((float)vidDuration);
+  float actualFPS = (1000.0f * (float)recordState.frameCnt) / ((float)vidDuration);
   uint8_t actualFPSint = (uint8_t)(lround(actualFPS));
   xSemaphoreTake(aviMutex, portMAX_DELAY);
-  buildAviHdr(actualFPSint, fsizePtr, frameCnt);
+  buildAviHdr(actualFPSint, fsizePtr, recordState.frameCnt);
   xSemaphoreGive(aviMutex);
   aviFile.seek(0, SeekSet); // start of file
   aviFile.write(aviHeader, AVI_HEADER_LEN);
   aviFile.close();
-  LOG_VRB("Final SD storage time %lu ms", millis() - cTime);
+  LOG_VRB("Final SD storage time %lu ms", millis() - recordState.cTime);
   uint32_t hTime = millis();
 #if INCLUDE_MQTT
   if (mqtt_active) {
-    sprintf(jsonBuff, "{\"RECORD\":\"OFF\", \"TIME\":\"%s\"}", esp_log_system_timestamp());
+    snprintf(jsonBuff, JSON_BUFF_LEN, "{\"RECORD\":\"OFF\", \"TIME\":\"%s\"}", esp_log_system_timestamp());
     mqttPublish(jsonBuff);
     mqttPublishPath("record", "off");
   }
@@ -435,32 +491,41 @@ static bool closeAvi() {
     if (alen > FILE_NAME_LEN - 1) LOG_WRN("file name truncated");
     STORAGE.rename(AVITEMP, aviFileName);
     LOG_VRB("AVI close time %lu ms", millis() - hTime);
-    cTime = millis() - cTime;
+    recordState.cTime = millis() - recordState.cTime;
 #if INCLUDE_TELEM
     stopTelemetry(aviFileName);
 #endif
-  if (dashCamOn) forceRecord = true; // restart continuous recording
+    if (dashCamOn) forceRecord = true; // restart continuous recording
     else {
       // AVI stats
       LOG_INF("******** AVI recording stats ********");
       LOG_ALT("Recorded %s", aviFileName);
       LOG_INF("AVI duration: %lu secs", vidDurationSecs);
-      LOG_INF("Number of frames: %u", frameCnt);
+      LOG_INF("Number of frames: %u", recordState.frameCnt);
       vTaskDelay(pdMS_TO_TICKS(10)); // allow lower priority logging task to catch up
       LOG_INF("Required FPS: %u", FPS);
       LOG_INF("Actual FPS: %0.1f", actualFPS);
-      LOG_INF("File size: %s", fmtSize(vidSize));
+      LOG_INF("File size: %s", fmtSize(recordState.vidSize));
       vTaskDelay(pdMS_TO_TICKS(10));
-      if (frameCnt) {
-        LOG_INF("Average frame length: %lu bytes", vidSize / frameCnt);
-        LOG_INF("Average frame monitoring time: %lu ms", dTimeTot / frameCnt);
-        LOG_INF("Average frame buffering time: %lu ms", fTimeTot / frameCnt);
-        LOG_INF("Average frame storage time: %lu ms", wTimeTot / frameCnt);
+      if (recordState.frameCnt > 0) {
+        LOG_INF("Average frame length: %lu bytes", recordState.vidSize / recordState.frameCnt);
+        LOG_INF("Average frame monitoring time: %lu ms", recordState.dTimeTot / recordState.frameCnt);
+        LOG_INF("Average frame buffering time: %lu ms", recordState.fTimeTot / recordState.frameCnt);
+        LOG_INF("Average frame storage time: %lu ms", recordState.wTimeTot / recordState.frameCnt);
         vTaskDelay(pdMS_TO_TICKS(10));
       }
-      LOG_INF("Average SD write speed: %lu kB/s", ((vidSize / wTimeTot) * 1000) / 1024);
-      LOG_INF("File open / completion times: %lu ms / %lu ms", oTime, cTime);
-      LOG_INF("Busy: %lu%%", std::min(100 * (wTimeTot + fTimeTot + dTimeTot + oTime + cTime) / vidDuration, (uint32_t)100));
+      if (recordState.wTimeTot > 0) {
+        LOG_INF("Average SD write speed: %lu kB/s", ((recordState.vidSize / recordState.wTimeTot) * 1000) / 1024);
+      } else {
+        LOG_INF("Average SD write speed: 0 kB/s");
+      }
+      LOG_INF("File open / completion times: %lu ms / %lu ms", recordState.oTime, recordState.cTime);
+      uint32_t totalBusyTime = recordState.wTimeTot + recordState.fTimeTot + recordState.dTimeTot + recordState.oTime + recordState.cTime;
+      if (vidDuration > 0) {
+        LOG_INF("Busy: %lu%%", std::min(100 * totalBusyTime / vidDuration, (uint32_t)100));
+      } else {
+        LOG_INF("Busy: 0%%");
+      }
       checkMemory();
       LOG_INF("*************************************");
       // send out notification of motion if requested
@@ -496,24 +561,7 @@ static bool closeAvi() {
   return (vidDurationSecs >= minSeconds) ? true : false;
 }
 
-// State structure for processFrame to reduce active registers and optimize cache.
-// Fields are grouped by size and ordered by first access to optimize hardware prefetcher.
-struct MotionCheckState {
-  // 4-byte fields (ordered by first access)
-  uint32_t lastRecoveryTime;    // First access: recovery check
-  uint32_t recoveryAttempts;    // Second access: recovery check
-  uint32_t lastFrameRefWarning; // Third access: frame retention check
-  uint32_t lastStallLogTime;    // Fourth access: stream stall check
-  int32_t  lastStalledStream;   // Fifth access: stream stall check
-  
-  // 1-byte fields (ordered by first access)
-  bool     haveMotion;          // Sixth access: motion state
-};
-
 static bool processFrame() {
-  // Initialize state structure to match original static variable defaults.
-  static MotionCheckState state = {0, 0, 0, 0, -1, false};
-  
   bool res = true;
   uint32_t dTime = millis();
 
@@ -530,13 +578,13 @@ static bool processFrame() {
     uint32_t currentTime = millis();
 
     // Limit recovery attempts to a specific time interval to prevent processor starvation.
-    if (currentTime - state.lastRecoveryTime >= RECOVERY_INTERVAL_MS) {
-      state.lastRecoveryTime = currentTime;
-      state.recoveryAttempts++;
+    if (currentTime - motionState.lastRecoveryTime >= RECOVERY_INTERVAL_MS) {
+      motionState.lastRecoveryTime = currentTime;
+      motionState.recoveryAttempts++;
 
-      if (state.recoveryAttempts <= MAX_RECOVERY_ATTEMPTS) {
+      if (motionState.recoveryAttempts <= MAX_RECOVERY_ATTEMPTS) {
         LOG_WRN("Camera fb_get returned NULL - attempting sensor recovery (attempt %u/%u)", 
-                (unsigned int)state.recoveryAttempts, (unsigned int)MAX_RECOVERY_ATTEMPTS);
+                (unsigned int)motionState.recoveryAttempts, (unsigned int)MAX_RECOVERY_ATTEMPTS);
         
         sensor_t* s = esp_camera_sensor_get();
         if (s != NULL && s->reset != NULL) {
@@ -558,7 +606,7 @@ static bool processFrame() {
       } else {
         // Display an error log after maximum consecutive attempts.
         LOG_ERR("Camera fb_get failed %u times. Recovery limit reached. System requires hard reset.", 
-                (unsigned int)state.recoveryAttempts);
+                (unsigned int)motionState.recoveryAttempts);
       }
     }
 
@@ -568,8 +616,8 @@ static bool processFrame() {
   }
   
   // Reset recovery counters when a valid frame is received.
-  state.recoveryAttempts = 0;
-  state.lastRecoveryTime = 0;
+  motionState.recoveryAttempts = 0;
+  motionState.lastRecoveryTime = 0;
 
   if (fb->len == 0 || fb->len > maxFrameBuffSize) { // Replaced implicit boolean conversion with explicit zero check.
     LOG_WRN("Invalid camera frame length: %u (max: %u)", (unsigned int)fb->len, (unsigned int)maxFrameBuffSize);
@@ -578,8 +626,8 @@ static bool processFrame() {
   }
 
   const bool frameRetained = retainCapturedFrame(fb);
-  if (!frameRetained && millis() - state.lastFrameRefWarning >= 5000) {
-    state.lastFrameRefWarning = millis();
+  if (!frameRetained && millis() - motionState.lastFrameRefWarning >= 5000) {
+    motionState.lastFrameRefWarning = millis();
     LOG_WRN("No shared-frame reference available; skipping live stream publication");
   }
   
@@ -590,9 +638,9 @@ static bool processFrame() {
       // The motion debug stream uses motionJpeg rather than the camera JPEG.
       if (frameSemaphore[i] != NULL && xSemaphoreGive(frameSemaphore[i]) != pdPASS) {
         uint32_t currentTime = millis();
-        if ((currentTime - state.lastStallLogTime >= STALL_LOG_INTERVAL_MS) || (state.lastStalledStream != i)) {
-          state.lastStallLogTime = currentTime;
-          state.lastStalledStream = i;
+        if ((currentTime - motionState.lastStallLogTime >= STALL_LOG_INTERVAL_MS) || (motionState.lastStalledStream != i)) {
+          motionState.lastStallLogTime = currentTime;
+          motionState.lastStalledStream = i;
           LOG_VRB("Stream %d consumer stalled (semaphore full)", i);
         }
       }
@@ -609,7 +657,7 @@ static bool processFrame() {
 
   // Determine if it is time to check for motion change.
   uint8_t reasonMask = 0; // Bitmask to capture multiple trigger sources.
-  bool prevMotion = state.haveMotion;
+  bool prevMotion = motionState.haveMotion;
   
   // Determine if it is time to check for motion change.
   bool shouldMonitor = doRecording ? isCapturing.load(std::memory_order_relaxed) : !dbgMotion;
@@ -631,11 +679,11 @@ static bool processFrame() {
       reasonMask |= 4; // Use bitwise OR to accumulate accelerometer motion trigger.
     }
 #endif
-    state.haveMotion = (reasonMask != 0); // Simplified boolean assignment using explicit non-zero comparison.
+    motionState.haveMotion = (reasonMask != 0); // Simplified boolean assignment using explicit non-zero comparison.
   }
 
   // Process motion status.
-  if (state.haveMotion && !prevMotion) {
+  if (motionState.haveMotion && !prevMotion) {
     // Start of movement detection.
 #if INCLUDE_PERIPH
     buzzerAlert(true); // Sound buzzer if enabled.
@@ -645,7 +693,7 @@ static bool processFrame() {
 #endif
   }
   
-  if (!state.haveMotion) {
+  if (!motionState.haveMotion) {
 #if INCLUDE_PERIPH
     if (lampAuto) {
       setLamp(0); // Turn off lamp.
@@ -656,7 +704,7 @@ static bool processFrame() {
 
   // Recording status.
   bool prevCapture = isCapturing.load(std::memory_order_relaxed);
-  bool isCapturingNow = state.haveMotion || forceRecord;
+  bool isCapturingNow = motionState.haveMotion || forceRecord;
   isCapturing.store(isCapturingNow, std::memory_order_relaxed);
   
   if (isCapturingNow && !prevCapture) {
@@ -687,10 +735,10 @@ static bool processFrame() {
   if (isCapturingNow) {
     // Capture is ongoing.
     if (!dashCamOn) showProgress();
-    if (frameCnt < frameLimit) {
-      dTimeTot += (millis() - dTime);
+    if (recordState.frameCnt < frameLimit) {
+      recordState.dTimeTot += (millis() - dTime);
       saveFrame(fb);
-      if (frameCnt >= frameLimit) {
+      if (recordState.frameCnt >= frameLimit) {
         // Stop saving frames for this AVI as limit reached.
         isCapturing.store(false, std::memory_order_relaxed);
         isCapturingNow = false;
@@ -701,7 +749,7 @@ static bool processFrame() {
       }
     }
 #if INCLUDE_PERIPH
-    if (buzzerUse && FPS > 0 && frameCnt >= (static_cast<uint32_t>(buzzerDuration) * static_cast<uint32_t>(FPS))) {
+    if (buzzerUse && FPS > 0 && recordState.frameCnt >= (static_cast<uint32_t>(buzzerDuration) * static_cast<uint32_t>(FPS))) {
       buzzerAlert(false); // Turn off after given period.
     }
 #endif
@@ -720,7 +768,7 @@ static bool processFrame() {
 }
 
 static void captureTask(void* parameter) {
-  // runs at period inerval,but catches up if interval exceeded
+  // runs at period interval, but catches up if interval exceeded
   TickType_t lastWake = xTaskGetTickCount(); 
   while (true) {
     if (!isPlaying.load(std::memory_order_relaxed)) processFrame();
@@ -751,7 +799,7 @@ static fnameStruct extractMeta(const char* fname) {
   // extract FPS, duration, and frame count from avi filename
   fnameStruct fnameMeta = {0, 0, 0};
   char fnameStr[FILE_NAME_LEN];
-  strcpy(fnameStr, fname);
+  strlcpy(fnameStr, fname, sizeof(fnameStr)); // Replaced unsafe strcpy with bounded strlcpy.
   // replace all '_' with space for sscanf
   replaceChar(fnameStr, '_', ' ');
   int items = sscanf(fnameStr, "%*s %*s %*s %hhu %lu", &fnameMeta.recFPS, &fnameMeta.recDuration);
@@ -762,22 +810,22 @@ static fnameStruct extractMeta(const char* fname) {
 static void playbackFPS(const char* fname) {
   // extract meta data from filename to commence playback
   fnameStruct fnameMeta = extractMeta(fname);
-  recFPS = fnameMeta.recFPS;
-  if (recFPS < 1) recFPS = 1;
-  recDuration = fnameMeta.recDuration;
-  recFPSinterval = 1000 / recFPS;
+  playbackState.recFPS = fnameMeta.recFPS;
+  if (playbackState.recFPS < 1) playbackState.recFPS = 1;
+  playbackState.recDuration = fnameMeta.recDuration;
+  playbackState.recFPSinterval = 1000 / playbackState.recFPS;
 }
 
 static void readSD() {
   // read next cluster from SD for playback
   uint32_t rTime = millis();
   // read to interim dram before copying to psram
-  readLen = 0;
+  playbackState.readLen = 0;
   if (!stopPlayback.load(std::memory_order_relaxed)) {
-    readLen = playbackFile.read(iSDbuffer + RAMSIZE + CHUNK_HDR, RAMSIZE);
+    playbackState.readLen = playbackFile.read(iSDbuffer + RAMSIZE + CHUNK_HDR, RAMSIZE);
     LOG_VRB("SD read time %lu ms", millis() - rTime);
   }
-  wTimeTot += millis() - rTime;
+  playbackState.wTimeTot += millis() - rTime;
   xSemaphoreGive(readSemaphore); // signal that ready
 }
 
@@ -787,12 +835,12 @@ void openSDfile(const char* streamFile) {
   if (stopPlayback.load(std::memory_order_relaxed)) LOG_WRN("Playback refused - capture in progress");
   else {
     stopPlaying("Already playing");
-    strcpy(aviFileName, streamFile);
+    strlcpy(aviFileName, streamFile, sizeof(aviFileName)); // Replaced unsafe strcpy with bounded strlcpy.
     LOG_INF("Playing %s", aviFileName);
     playbackFile = STORAGE.open(aviFileName, FILE_READ);
     playbackFile.seek(AVI_HEADER_LEN, SeekSet); // skip over header
     playbackFPS(aviFileName);
-    isPlaying.store(true, std::memory_order_relaxed); //playback status
+    isPlaying.store(true, std::memory_order_relaxed); // playback status
     doPlayback = true; // control playback
     readSD(); // prime playback task
   }
@@ -801,108 +849,119 @@ void openSDfile(const char* streamFile) {
 mjpegStruct getNextFrame(bool firstCall) {
   // get next cluster on demand when ready for opened avi
   mjpegStruct mjpegData = {0, 0, 0};
-  static bool remainingBuff;
-  static bool completedPlayback; // indicates that playback completed 
-  static size_t buffOffset;
-  static uint32_t hTimeTot;
-  static uint32_t tTimeTot;
-  static uint32_t hTime;
-  static size_t remainingFrame;
-  static size_t buffLen;
-  static TickType_t lastWake;
-  static TickType_t period;
   const uint32_t dcVal = 0x63643030; // value of 00dc marker
   if (firstCall) {
-    sTime = millis();
-    hTime = millis();
-    remainingBuff = completedPlayback = false;
-    frameCnt = remainingFrame = vidSize = buffOffset = 0;
-    wTimeTot = fTimeTot = hTimeTot = tTimeTot = 1; // avoid divide by 0
-    period = pdMS_TO_TICKS(recFPSinterval);
-    lastWake = xTaskGetTickCount();
+    playbackState.sTime = millis();
+    playbackState.hTime = millis();
+    playbackState.remainingBuff = false;
+    playbackState.completedPlayback = false;
+    playbackState.frameCnt = 0;
+    playbackState.remainingFrame = 0;
+    playbackState.vidSize = 0;
+    playbackState.buffOffset = 0;
+    playbackState.wTimeTot = 1; // avoid divide by 0
+    playbackState.fTimeTot = 1;
+    playbackState.hTimeTot = 1;
+    playbackState.tTimeTot = 1;
+    playbackState.period = pdMS_TO_TICKS(playbackState.recFPSinterval);
+    playbackState.lastWake = xTaskGetTickCount();
   }
-  LOG_VRB("http send time %lu ms", millis() - hTime);
-  hTimeTot += millis() - hTime;
+  LOG_VRB("http send time %lu ms", millis() - playbackState.hTime);
+  playbackState.hTimeTot += millis() - playbackState.hTime;
   uint32_t mTime = millis();
   if (!stopPlayback.load(std::memory_order_relaxed)) {
     // continue sending out frames
-    if (!remainingBuff) {
+    if (!playbackState.remainingBuff) {
       // load more data from SD
       mTime = millis();
       // move final bytes to buffer start in case jpeg marker at end of buffer
       memcpy(iSDbuffer, iSDbuffer + RAMSIZE, CHUNK_HDR);
       xSemaphoreTake(readSemaphore, portMAX_DELAY); // wait for read from SD card completed
-      buffLen = readLen;
+      playbackState.buffLen = playbackState.readLen;
       LOG_VRB("SD wait time %lu ms", millis() - mTime);
-      wTimeTot += millis() - mTime;
+      playbackState.wTimeTot += millis() - mTime;
       mTime = millis();
       // overlap buffer by CHUNK_HDR to prevent jpeg marker being split between buffers
-      memcpy(iSDbuffer + CHUNK_HDR, iSDbuffer + RAMSIZE + CHUNK_HDR, buffLen); // load new cluster from double buffer
-      LOG_VRB("memcpy took %lu ms for %u bytes", millis() - mTime, buffLen);
-      fTimeTot += millis() - mTime;
-      remainingBuff = true;
-      if (buffOffset > RAMSIZE) buffOffset = 4; // special case, marker overlaps end of buffer
-      else buffOffset = frameCnt ? 0 : CHUNK_HDR; // only before 1st frame
+      memcpy(iSDbuffer + CHUNK_HDR, iSDbuffer + RAMSIZE + CHUNK_HDR, playbackState.buffLen); // load new cluster from double buffer
+      LOG_VRB("memcpy took %lu ms for %u bytes", millis() - mTime, (unsigned int)playbackState.buffLen);
+      playbackState.fTimeTot += millis() - mTime;
+      playbackState.remainingBuff = true;
+      if (playbackState.buffOffset > RAMSIZE) playbackState.buffOffset = 4; // special case, marker overlaps end of buffer
+      else playbackState.buffOffset = playbackState.frameCnt ? 0 : CHUNK_HDR; // only before 1st frame
       xTaskNotifyGive(playbackHandle); // wake up task to get next cluster - sets readLen
     }
     mTime = millis();
-    if (!remainingFrame) {
+    if (!playbackState.remainingFrame) {
       // at start of jpeg frame marker
       uint32_t inVal;
-      memcpy(&inVal, iSDbuffer + buffOffset, 4);
+      memcpy(&inVal, iSDbuffer + playbackState.buffOffset, 4);
       if (inVal != dcVal) {
         // reached end of frames to stream
-        mjpegData.buffLen = buffOffset; // remainder of final jpeg
+        mjpegData.buffLen = playbackState.buffOffset; // remainder of final jpeg
         mjpegData.buffOffset = 0; // from start of buff
         mjpegData.jpegSize = 0;
         stopPlayback.store(true, std::memory_order_relaxed);
-        completedPlayback = true;
+        playbackState.completedPlayback = true;
         LOG_CMD("#SP"); // notify browser
         return mjpegData;
       } else {
         // get jpeg frame size
         uint32_t jpegSize;
-        memcpy(&jpegSize, iSDbuffer + buffOffset + 4, 4);
-        remainingFrame = jpegSize;
-        vidSize += jpegSize;
-        buffOffset += CHUNK_HDR; // skip over marker
+        memcpy(&jpegSize, iSDbuffer + playbackState.buffOffset + 4, 4);
+        playbackState.remainingFrame = jpegSize;
+        playbackState.vidSize += jpegSize;
+        playbackState.buffOffset += CHUNK_HDR; // skip over marker
         mjpegData.jpegSize = jpegSize; // signal start of jpeg to webServer
         mTime = millis();
         // wait for adjusted frame rate interval to continue
-        vTaskDelayUntil(&lastWake, period);
+        vTaskDelayUntil(&playbackState.lastWake, playbackState.period);
         LOG_VRB("frame timer wait %lu ms", millis() - mTime);
-        tTimeTot += millis() - mTime;
-        frameCnt++;
+        playbackState.tTimeTot += millis() - mTime;
+        playbackState.frameCnt++;
         showProgress();
       }
-    } else mjpegData.jpegSize = 0; // within frame,
+    } else mjpegData.jpegSize = 0; // within frame
     // determine amount of data to send to webServer
-    if (buffOffset > RAMSIZE) mjpegData.buffLen = 0; // special case
-    else mjpegData.buffLen = (remainingFrame > buffLen - buffOffset) ? buffLen - buffOffset : remainingFrame;
-    mjpegData.buffOffset = buffOffset; // from here
-    remainingFrame -= mjpegData.buffLen;
-    buffOffset += mjpegData.buffLen;
-    if (buffOffset >= buffLen) remainingBuff = false;
+    if (playbackState.buffOffset > RAMSIZE) mjpegData.buffLen = 0; // special case
+    else mjpegData.buffLen = (playbackState.remainingFrame > playbackState.buffLen - playbackState.buffOffset) ? playbackState.buffLen - playbackState.buffOffset : playbackState.remainingFrame;
+    mjpegData.buffOffset = playbackState.buffOffset; // from here
+    playbackState.remainingFrame -= mjpegData.buffLen;
+    playbackState.buffOffset += mjpegData.buffLen;
+    if (playbackState.buffOffset >= playbackState.buffLen) playbackState.remainingBuff = false;
   } else {
     // finished, close SD file used for streaming
     playbackFile.close();
     logLine();
-    if (!completedPlayback) LOG_INF("Force close playback");
-    uint32_t playDuration = (millis() - sTime) / 1000;
-    uint32_t totBusy = wTimeTot + fTimeTot + hTimeTot;
+    if (!playbackState.completedPlayback) LOG_INF("Force close playback");
+    uint32_t playDuration = (millis() - playbackState.sTime) / 1000;
+    if (playDuration == 0) playDuration = 1; // Guard against division by zero.
+    uint32_t totBusy = playbackState.wTimeTot + playbackState.fTimeTot + playbackState.hTimeTot;
     LOG_INF("******** AVI playback stats ********");
     LOG_INF("Playback %s", aviFileName);
-    LOG_INF("Recorded FPS %u, duration %lu secs", recFPS, recDuration);
-    LOG_INF("Playback FPS %0.1f, duration %lu secs", (float)frameCnt / playDuration, playDuration);
-    LOG_INF("Number of frames: %u", frameCnt);
+    LOG_INF("Recorded FPS %u, duration %lu secs", playbackState.recFPS, playbackState.recDuration);
+    if (playDuration > 0) {
+      LOG_INF("Playback FPS %0.1f, duration %lu secs", (float)playbackState.frameCnt / playDuration, playDuration);
+    } else {
+      LOG_INF("Playback FPS 0.0, duration %lu secs", playDuration);
+    }
+    LOG_INF("Number of frames: %u", playbackState.frameCnt);
     vTaskDelay(pdMS_TO_TICKS(10)); // allow time for lower priority logging task to catch up
-    if (frameCnt) {
-      LOG_INF("Average SD read speed: %lu kB/s", ((vidSize / wTimeTot) * 1000) / 1024);
-      LOG_INF("Average frame SD read time: %lu ms", wTimeTot / frameCnt);
-      LOG_INF("Average frame processing time: %lu ms", fTimeTot / frameCnt);
-      LOG_INF("Average frame delay time: %lu ms", tTimeTot / frameCnt);
-      LOG_INF("Average http send time: %lu ms", hTimeTot / frameCnt);
-      LOG_INF("Busy: %lu%%", min(100 * totBusy / (totBusy + tTimeTot), (uint32_t)100));
+    if (playbackState.frameCnt > 0) {
+      if (playbackState.wTimeTot > 0) {
+        LOG_INF("Average SD read speed: %lu kB/s", ((playbackState.vidSize / playbackState.wTimeTot) * 1000) / 1024);
+      } else {
+        LOG_INF("Average SD read speed: 0 kB/s");
+      }
+      LOG_INF("Average frame SD read time: %lu ms", playbackState.wTimeTot / playbackState.frameCnt);
+      LOG_INF("Average frame processing time: %lu ms", playbackState.fTimeTot / playbackState.frameCnt);
+      LOG_INF("Average frame delay time: %lu ms", playbackState.tTimeTot / playbackState.frameCnt);
+      LOG_INF("Average http send time: %lu ms", playbackState.hTimeTot / playbackState.frameCnt);
+      uint32_t totalDuration = totBusy + playbackState.tTimeTot;
+      if (totalDuration > 0) {
+        LOG_INF("Busy: %lu%%", std::min(100 * totBusy / totalDuration, (uint32_t)100));
+      } else {
+        LOG_INF("Busy: 0%%");
+      }
       vTaskDelay(pdMS_TO_TICKS(10));
     }
     checkMemory();
@@ -911,7 +970,7 @@ mjpegStruct getNextFrame(bool firstCall) {
     isPlaying.store(false, std::memory_order_relaxed);
     mjpegData.buffLen = mjpegData.buffOffset = 0; // signal end of jpeg
   }
-  hTime = millis();
+  playbackState.hTime = millis();
   return mjpegData;
 }
 
@@ -1112,7 +1171,7 @@ static bool camPower() {
 #endif
 
 static esp_err_t changeXCLK(camera_config_t config) {
-  //since the original setup doesnt create over 20MHz clock, we do it forcefully
+  // since the original setup doesnt create over 20MHz clock, we do it forcefully
   if (config.xclk_freq_hz <= 20 * OneMHz) return ESP_OK;
   esp_err_t res = ESP_OK;
   // Deinitialize the existing LEDC configuration
@@ -1162,7 +1221,6 @@ bool initCam() {
     siocGpio = -1;
   }
 #endif
-
 
   // Cache PSRAM size to avoid multiple hardware/register reads
   const size_t psramSize = ESP.getPsramSize();
@@ -1226,7 +1284,7 @@ bool initCam() {
   config.frame_size = maxFS;
   config.jpeg_quality = 12;
   config.fb_count = CAMERA_FB_COUNT;
-  config.sccb_i2c_port = 0;// using I2C 0. to be sure what port we are using.
+  config.sccb_i2c_port = 0; // using I2C 0. to be sure what port we are using.
 
 #if defined(CAMERA_MODEL_ESP_EYE)
   pinMode(13, INPUT_PULLUP);
@@ -1253,13 +1311,15 @@ bool initCam() {
     }
   }
   setLamp(DevStatus::STARTING, lampLevel);
-  if (err != ESP_OK) sprintf(saveFailure, "Camera init error 0x%X:%s on %s", err, espErrMsg(err), CAM_BOARD);
+  if (err != ESP_OK) {
+    snprintf(saveFailure, SF_LEN, "Camera init error 0x%X:%s on %s", err, espErrMsg(err), CAM_BOARD); // Replaced unsafe sprintf with bounded snprintf.
+  }
   return err == ESP_OK ? true : false;
 }
 
 bool prepCam() {
 #if INCLUDE_DRONE
-  // in drone mode, continuous dashcam rcording is enabled
+  // in drone mode, continuous dashcam recording is enabled
   // set dashcam recording option on
   timeLapseOn = useMotion = false;
   if (!dashCamOn) dashCamOn = 2; // apply default 2 minute recordings if not specified
@@ -1274,13 +1334,13 @@ bool prepCam() {
     PID = s->id.PID;
     switch (PID) {
       case (OV2640_PID):
-        strcpy(camModel, "OV2640");
+        strlcpy(camModel, "OV2640", sizeof(camModel)); // Replaced unsafe strcpy with bounded strlcpy.
         break;
       case (OV3660_PID):
-        strcpy(camModel, "OV3660");
+        strlcpy(camModel, "OV3660", sizeof(camModel)); // Replaced unsafe strcpy with bounded strlcpy.
         break;
       case (OV5640_PID): {
-        strcpy(camModel, "OV5640");
+        strlcpy(camModel, "OV5640", sizeof(camModel)); // Replaced unsafe strcpy with bounded strlcpy.
 #if INCLUDE_AF
         // enable autofocus for OV5640 if equipped - see https://github.com/0015/ESP32-OV5640-AF
         ov5640AF.start(s);
@@ -1292,7 +1352,7 @@ bool prepCam() {
         break;
       }
       case (MEGA_CCM_PID):
-        strcpy(camModel, "PY260");
+        strlcpy(camModel, "PY260", sizeof(camModel)); // Replaced unsafe strcpy with bounded strlcpy.
         break;
       default:
         // not recognised
@@ -1304,7 +1364,7 @@ bool prepCam() {
     
     if (res) {
       // set frame size to configured value
-      char fsizePtrStr[4];
+      char fsizePtrStr[8] = {0}; // Standardized buffer size to prevent parsing overflow.
       if (retrieveConfigVal("framesize", fsizePtrStr)) {
         int parsed_size = 0;
         auto res = std::from_chars(fsizePtrStr, fsizePtrStr + sizeof(fsizePtrStr), parsed_size);
@@ -1326,9 +1386,9 @@ bool prepCam() {
       // model specific corrections
       if (PID == OV3660_PID) {
         // initial sensors are flipped vertically and colors are a bit saturated
-        s->set_vflip(s, 1);//flip it back
-        s->set_brightness(s, 1);//up the brightness just a bit
-        s->set_saturation(s, -2);//lower the saturation
+        s->set_vflip(s, 1); // flip it back
+        s->set_brightness(s, 1); // up the brightness just a bit
+        s->set_saturation(s, -2); // lower the saturation
       }
 
   #if defined(CAMERA_MODEL_M5STACK_WIDE) || defined(CAMERA_MODEL_M5STACK_ESP32CAM)
