@@ -24,6 +24,8 @@ The application supports:
 * [Intercom](#intercom) feature using mic and speaker on ESP and mic and speaker on user device browser.
 * Option of [Ethernet](#configuration-web-page) network selection instead of Wifi
 
+A fork by [@Wombel73](https://github.com/Wombel73/DFRobot-ESP32-S3-AI_MJPEG2SD) provides support for GC2145 (non JPEG) camera models.
+
 The ESP32 cannot support all of the features as it will run out of heap space. For better functionality and performance, use one of the new ESP32S3 camera boards, eg Freenove ESP32S3 Cam, ESP32S3 XIAO Sense, ESP32-S3-Cam (AI Thinker style), but avoid no-name boards marked `ESPS3 RE:1.0`
 
 ***This is a complex app and some users are raising issues when the app reports a warning, but this is the app notifying the user that there is an problem with their setup, which only the user can fix. Be aware that some clone boards have different specs to the original, eg PSRAM size. Please only raise issues for actual bugs (ERR messages, unhandled library error or crash). Thanks.  
